@@ -25,7 +25,8 @@ The same code runs in both builds; it detects at runtime whether it is packaged
    <https://apps.microsoft.com/detail/9NCKT4BX2BM7>).
 3. `src/ForecastCenter/Packaging/Package.appxmanifest` already carries the product identity
    from **Product management > Product identity** (`Wrenchware.ForecastCenter`, publisher
-   `CN=2FF27026-D288-4721-AF75-758FA73DF3A2`, display name `Wrenchware`).
+   `CN=2FF27026-D288-4721-AF75-758FA73DF3A2`, display name `natv labs`). The display name must match the account's publisher
+   display name exactly or Partner Center rejects the upload.
 
 ## Building the upload package
 
