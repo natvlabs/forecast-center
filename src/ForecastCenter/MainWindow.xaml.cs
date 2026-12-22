@@ -40,7 +40,11 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer _weatherRefreshTimer;
     private readonly DispatcherQueueTimer _tideStatusTimer;
     private readonly DispatcherQueueTimer _radarRevealFallbackTimer;
-    private readonly Dictionary<FrameworkElement, int> _overlayVersions = [];
+    // Counts the times the radar's loading cover has gone up, so work left over from an earlier one is ignored.
+    private int _radarCoverCycle;
+    private bool _radarCoverLifting;
+    // The dashboard map's current navigation. Null while the cover waits for a new one to start.
+    private ulong? _radarNavigationId;
     private string? _radarConditionsKey;
     private bool _settingsUiBuilt;
     private string? _lastUpdateStatus;
@@ -116,6 +120,10 @@ public sealed partial class MainWindow : Window
             }
         };
         StartLoadingShimmer(RadarLoadingShimmer);
+        HideDashboardRadar();
+        // Hidden before the first frame so the launch animation never starts from a visible dashboard.
+        foreach (var (section, _) in DashboardEntranceOrder())
+            ElementCompositionPreview.GetElementVisual(section).Opacity = 0;
         // Keep startup focus off the location picker without removing its normal
         // keyboard focus visual when the user tabs to it later.
         WeatherPage.Loaded += (_, _) =>
@@ -144,7 +152,7 @@ public sealed partial class MainWindow : Window
         _radarRevealFallbackTimer = DispatcherQueue.CreateTimer();
         _radarRevealFallbackTimer.Interval = TimeSpan.FromSeconds(5);
         _radarRevealFallbackTimer.IsRepeating = false;
-        _radarRevealFallbackTimer.Tick += (_, _) => HideLoadingOverlay(DashboardRadarLoading);
+        _radarRevealFallbackTimer.Tick += (_, _) => LiftRadarCover();
         Title = "Forecast Center";
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
@@ -370,7 +378,8 @@ public sealed partial class MainWindow : Window
 
         // Saved data was already prefetched during MainWindow construction; paint it now.
         var hasCachedForecast = await ViewModel.LoadCachedAsync();
-        if (!hasCachedForecast) ShowDashboardSkeletonForColdLaunch();
+        if (hasCachedForecast) AnimateDashboardEntrance();
+        else ShowDashboardSkeletonForColdLaunch();
 
         // Start all independent slow work in parallel: WebView2 startup, NOAA observed radar,
         // HRRR future radar (disk cache or NOMADS), and live weather providers.
@@ -386,8 +395,7 @@ public sealed partial class MainWindow : Window
         UpdateDefaultLocationButton();
         SyncTideStationPickers();
 
-        // When cached weather is already painted, the dashboard is immediately visible on
-        // the first frame with no skeleton delay. Only cold launches wait on the skeleton cap.
+        // Cached weather is already animating in. Only cold launches wait on the skeleton cap.
         if (!hasCachedForecast)
         {
             await Task.WhenAny(initialWeatherLoad, Task.Delay(1100));
@@ -537,6 +545,7 @@ public sealed partial class MainWindow : Window
         try
         {
             LogRadarStartup("Dashboard radar initialization requested.");
+            var cycle = _radarCoverCycle;
             var initialization = InitializeRadarAsync(DashboardRadarWebView);
             if (await Task.WhenAny(initialization, Task.Delay(TimeSpan.FromSeconds(12))) != initialization)
             {
@@ -549,12 +558,7 @@ public sealed partial class MainWindow : Window
 
             await initialization;
             await Task.Delay(TimeSpan.FromSeconds(12));
-            if (DashboardRadarLoading.Visibility == Visibility.Visible)
-            {
-                SetDashboardRadarLoadingText(
-                    "Radar is temporarily unavailable",
-                    "Check the connection or open Radar to try again");
-            }
+            if (cycle == _radarCoverCycle && DashboardRadarLoading.Visibility == Visibility.Visible) ShowRadarUnavailable();
         }
         catch (Exception ex)
         {
@@ -573,22 +577,13 @@ public sealed partial class MainWindow : Window
 
     private void SetDashboardRadarLoadingText(string title, string subtitle)
     {
-        if (FindDescendantByName<TextBlock>(DashboardRadarLoading, "DashboardRadarLoadingTitle") is { } titleBlock)
-            titleBlock.Text = title;
-        if (FindDescendantByName<TextBlock>(DashboardRadarLoading, "DashboardRadarLoadingSubtitle") is { } subtitleBlock)
-            subtitleBlock.Text = subtitle;
+        RadarLoadingTitle.Text = title;
+        RadarLoadingSubtitle.Text = subtitle;
     }
 
-    private static T? FindDescendantByName<T>(DependencyObject root, string name) where T : FrameworkElement
-    {
-        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
-        {
-            var child = VisualTreeHelper.GetChild(root, index);
-            if (child is T element && element.Name == name) return element;
-            if (FindDescendantByName<T>(child, name) is { } descendant) return descendant;
-        }
-        return null;
-    }
+    private void ShowRadarUnavailable() => SetDashboardRadarLoadingText(
+        "Radar is temporarily unavailable",
+        "Check the connection or open Radar to try again");
 
     private void LogRadarStartup(string message, Exception? exception = null)
     {
@@ -909,52 +904,90 @@ public sealed partial class MainWindow : Window
 
     private void AnimatePageEntrance(FrameworkElement page)
     {
-        var visual = ElementCompositionPreview.GetElementVisual(page);
-        visual.StopAnimation(nameof(visual.Opacity));
-        visual.StopAnimation(nameof(visual.Offset));
-        if (!_uiSettings.AnimationsEnabled)
+        if (!ReferenceEquals(page, SettingsPage))
         {
-            visual.Opacity = 1;
-            visual.Offset = Vector3.Zero;
-            if (ReferenceEquals(page, SettingsPage)) RiseInSettingsContent();
+            AnimateEntrance(page);
             return;
         }
-        if (ReferenceEquals(page, SettingsPage))
+
+        // Settings opens like a Windows Settings page: the title and tabs fade in place
+        // and only the content rises from below.
+        var visual = ElementCompositionPreview.GetElementVisual(page);
+        visual.StopAnimation(nameof(visual.Opacity));
+        visual.Opacity = 1;
+        if (_uiSettings.AnimationsEnabled)
         {
-            // Settings opens like a Windows Settings page: the title and tabs fade in place
-            // and only the content rises from below.
-            visual.Offset = Vector3.Zero;
-            visual.Opacity = 0;
             var quickFade = visual.Compositor.CreateScalarKeyFrameAnimation();
+            quickFade.InsertKeyFrame(0, 0);
             quickFade.InsertKeyFrame(1, 1, visual.Compositor.CreateLinearEasingFunction());
             quickFade.Duration = TimeSpan.FromMilliseconds(150);
             visual.StartAnimation(nameof(visual.Opacity), quickFade);
-            RiseInSettingsContent();
+        }
+        RiseInSettingsContent();
+    }
+
+    /// <summary>
+    /// Fades an element in while it rises a few pixels. Short and decelerating, so it feels
+    /// immediate rather than staged.
+    /// </summary>
+    private void AnimateEntrance(UIElement element, TimeSpan delay = default)
+    {
+        ElementCompositionPreview.SetIsTranslationEnabled(element, true);
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        visual.StopAnimation(nameof(visual.Opacity));
+        visual.StopAnimation("Translation");
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            visual.Opacity = 1;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
             return;
         }
 
         var compositor = visual.Compositor;
-        var easing = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1f));
-
-        visual.Opacity = 0;
-        visual.Offset = new Vector3(0, 12, 0);
-
-        // Short and decelerating: page switches should feel immediate, not staged.
+        var easing = EntranceEasing(compositor);
         var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(0, 0);
         fade.InsertKeyFrame(1, 1, easing);
         fade.Duration = TimeSpan.FromMilliseconds(220);
+        fade.DelayTime = delay;
+        fade.DelayBehavior = Microsoft.UI.Composition.AnimationDelayBehavior.SetInitialValueBeforeDelay;
 
         var rise = compositor.CreateVector3KeyFrameAnimation();
+        rise.InsertKeyFrame(0, new Vector3(0, 12, 0));
         rise.InsertKeyFrame(1, Vector3.Zero, easing);
         rise.Duration = TimeSpan.FromMilliseconds(300);
+        rise.DelayTime = delay;
+        rise.DelayBehavior = Microsoft.UI.Composition.AnimationDelayBehavior.SetInitialValueBeforeDelay;
 
         visual.StartAnimation(nameof(visual.Opacity), fade);
-        visual.StartAnimation(nameof(visual.Offset), rise);
+        visual.StartAnimation("Translation", rise);
+    }
+
+    private static Microsoft.UI.Composition.CompositionEasingFunction EntranceEasing(Microsoft.UI.Composition.Compositor compositor) =>
+        compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1f));
+
+    /// <summary>The dashboard sections in reading order, each with its step in the launch animation.</summary>
+    private (FrameworkElement Section, int Step)[] DashboardEntranceOrder() =>
+    [
+        (DashboardHeader, 0),
+        (CurrentWeatherCard, 0),
+        (DashboardRadarSection, 1),
+        (CommandCenterGrid, 2),
+        (HourlySection, 3),
+        (DailySection, 4),
+        (BottomFeaturesGrid, 4)
+    ];
+
+    private void AnimateDashboardEntrance()
+    {
+        foreach (var (section, step) in DashboardEntranceOrder())
+            AnimateEntrance(section, TimeSpan.FromMilliseconds(40 * step));
     }
 
     private async Task RevealDashboardAsync()
     {
-        AnimatePageEntrance(WeatherPage);
+        ElementCompositionPreview.GetElementVisual(WeatherPage).Opacity = 1;
+        AnimateDashboardEntrance();
         var skeletonVisual = ElementCompositionPreview.GetElementVisual(DashboardSkeleton);
         if (_uiSettings.AnimationsEnabled)
         {
@@ -1069,7 +1102,7 @@ public sealed partial class MainWindow : Window
     private async Task ChangeLocationWithTransitionAsync(LocationResult location, bool saveLocation)
     {
         CloseActiveForecastToolTip();
-        ShowLoadingOverlay(DashboardRadarLoading);
+        ShowRadarCover();
         await AnimateDashboardOpacityAsync(.78f, 150);
         try
         {
@@ -1107,8 +1140,15 @@ public sealed partial class MainWindow : Window
     {
         StartObservedRadarPrefetch(ViewModel.CurrentLocation, forceFresh: true);
         StartHrrrPrefetch(ViewModel.CurrentLocation);
-        if (DashboardRadarWebView.CoreWebView2 is not null) DashboardRadarWebView.Source = await GetRadarSourceAsync(true);
-        if (_radarReady && RadarWebView?.CoreWebView2 is not null) RadarWebView.Source = await GetRadarSourceAsync(false);
+        if (DashboardRadarWebView.CoreWebView2 is not null) NavigateRadar(DashboardRadarWebView, await GetRadarSourceAsync(true));
+        if (_radarReady && RadarWebView?.CoreWebView2 is not null) NavigateRadar(RadarWebView, await GetRadarSourceAsync(false));
+    }
+
+    /// <summary>Setting Source to the address it already has does nothing, which would leave the loading cover up.</summary>
+    private static void NavigateRadar(WebView2 webView, Uri source)
+    {
+        if (webView.Source == source) webView.CoreWebView2.Reload();
+        else webView.Source = source;
     }
     private void ForecastScroll_Tapped(object sender, TappedRoutedEventArgs e)
     {
@@ -1168,6 +1208,12 @@ public sealed partial class MainWindow : Window
     private void DashboardGrid_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (Math.Abs(e.NewSize.Width - e.PreviousSize.Width) < 0.5) return;
+        if (e.PreviousSize.Width == 0)
+        {
+            // The first size has nothing to debounce. Waiting would show the cards stacked on each other.
+            UpdateForecastLayout(e.NewSize.Width);
+            return;
+        }
         _pendingDashboardWidth = e.NewSize.Width;
         _resizeTimer.Stop();
         _resizeTimer.Start();
@@ -1666,7 +1712,7 @@ public sealed partial class MainWindow : Window
         }
 
         var compositor = visual.Compositor;
-        var easing = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1f));
+        var easing = EntranceEasing(compositor);
         // A long travel with a hard deceleration: most of the distance is covered in the first
         // few frames, then the content settles gently.
         var rise = compositor.CreateVector3KeyFrameAnimation();
@@ -2061,42 +2107,77 @@ public sealed partial class MainWindow : Window
     private static void StopLoadingShimmer(FrameworkElement element) =>
         ElementCompositionPreview.GetElementVisual(element).StopAnimation("Offset.X");
 
-    private FrameworkElement? ShimmerFor(FrameworkElement overlay) =>
-        ReferenceEquals(overlay, DashboardRadarLoading) ? RadarLoadingShimmer : null;
-
-    private void ShowLoadingOverlay(FrameworkElement overlay)
+    private void ShowRadarCover()
     {
-        // Invalidate any fade-out in flight so it cannot collapse the overlay we just showed.
-        _overlayVersions[overlay] = _overlayVersions.GetValueOrDefault(overlay) + 1;
-        var visual = ElementCompositionPreview.GetElementVisual(overlay);
+        // A new cycle also stops a fade-out in flight from collapsing the cover we just showed.
+        _radarCoverCycle++;
+        _radarCoverLifting = false;
+        _radarNavigationId = null;
+        _radarRevealFallbackTimer.Stop();
+        // If WebView2 never started, nothing is about to load, so keep the message that says why.
+        if (DashboardRadarWebView.CoreWebView2 is not null)
+            SetDashboardRadarLoadingText("Initializing live radar", "Loading map and latest weather frames");
+        var visual = ElementCompositionPreview.GetElementVisual(DashboardRadarLoading);
         visual.StopAnimation("Opacity");
         visual.Opacity = 1;
-        overlay.Opacity = 1;
-        var wasVisible = overlay.Visibility == Visibility.Visible;
-        overlay.Visibility = Visibility.Visible;
-        if (!wasVisible && ShimmerFor(overlay) is { } shimmer) StartLoadingShimmer(shimmer);
+        var wasVisible = DashboardRadarLoading.Visibility == Visibility.Visible;
+        DashboardRadarLoading.Visibility = Visibility.Visible;
+        HideDashboardRadar();
+        if (!wasVisible) StartLoadingShimmer(RadarLoadingShimmer);
     }
 
-    private async void HideLoadingOverlay(FrameworkElement overlay)
+    /// <summary>The loading cover is translucent, so the map stays hidden beneath it until it has drawn.</summary>
+    private void HideDashboardRadar()
     {
-        if (overlay.Visibility != Visibility.Visible) return;
-        var version = _overlayVersions[overlay] = _overlayVersions.GetValueOrDefault(overlay) + 1;
-        var visual = ElementCompositionPreview.GetElementVisual(overlay);
+        var visual = ElementCompositionPreview.GetElementVisual(DashboardRadarWebView);
+        visual.StopAnimation(nameof(visual.Opacity));
+        visual.Opacity = 0;
+    }
+
+    /// <summary>The map fades in and eases up to full size as its loading cover fades, so the last thing to load lands softly.</summary>
+    private void RevealDashboardRadar()
+    {
+        var visual = ElementCompositionPreview.GetElementVisual(DashboardRadarWebView);
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            visual.Opacity = 1;
+            return;
+        }
+        var fade = visual.Compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(0, 0);
+        fade.InsertKeyFrame(1, 1);
+        fade.Duration = TimeSpan.FromMilliseconds(300);
+        visual.StartAnimation(nameof(visual.Opacity), fade);
+        visual.CenterPoint = new Vector3((float)DashboardRadarWebView.ActualWidth / 2, (float)DashboardRadarWebView.ActualHeight / 2, 0);
+        var settle = visual.Compositor.CreateVector3KeyFrameAnimation();
+        settle.InsertKeyFrame(0, new Vector3(0.98f, 0.98f, 1));
+        settle.InsertKeyFrame(1, Vector3.One, EntranceEasing(visual.Compositor));
+        settle.Duration = TimeSpan.FromMilliseconds(300);
+        visual.StartAnimation(nameof(visual.Scale), settle);
+    }
+
+    private async void LiftRadarCover()
+    {
+        if (DashboardRadarLoading.Visibility != Visibility.Visible || _radarCoverLifting) return;
+        _radarCoverLifting = true;
+        var cycle = _radarCoverCycle;
+        RevealDashboardRadar();
+        var visual = ElementCompositionPreview.GetElementVisual(DashboardRadarLoading);
         if (_uiSettings.AnimationsEnabled)
         {
             var animation = visual.Compositor.CreateScalarKeyFrameAnimation();
             animation.InsertKeyFrame(0, 1f);
             animation.InsertKeyFrame(1, 0f);
-            animation.Duration = TimeSpan.FromMilliseconds(160);
+            animation.Duration = TimeSpan.FromMilliseconds(300);
             visual.StartAnimation("Opacity", animation);
-            await Task.Delay(175);
-            if (_overlayVersions.GetValueOrDefault(overlay) != version) return;
+            await Task.Delay(315);
+            if (cycle != _radarCoverCycle) return;
         }
-        overlay.Visibility = Visibility.Collapsed;
-        overlay.Opacity = 1;
+        _radarCoverLifting = false;
+        DashboardRadarLoading.Visibility = Visibility.Collapsed;
         visual.StopAnimation("Opacity");
         visual.Opacity = 1;
-        if (ShimmerFor(overlay) is { } shimmer) StopLoadingShimmer(shimmer);
+        StopLoadingShimmer(RadarLoadingShimmer);
     }
 
     private async Task InitializeRadarAsync(WebView2 webView)
@@ -2113,15 +2194,22 @@ public sealed partial class MainWindow : Window
         webView.CoreWebView2.NavigationCompleted += (sender, e) =>
         {
             LogRadarStartup($"Navigation completed for {target}; success={e.IsSuccess}; error={e.WebErrorStatus}.");
-            // The page reports "radarReady" once the base map has drawn; until then the
-            // overlay stays up so a half-loaded map is never revealed. The timer is
-            // only a fallback if that message never arrives.
-            if (ReferenceEquals(webView, DashboardRadarWebView) && e.IsSuccess)
+            // Also skips a navigation that a newer location replaced.
+            if (!ReferenceEquals(webView, DashboardRadarWebView) || e.NavigationId != _radarNavigationId) return;
+            if (!e.IsSuccess)
             {
-                _radarRevealFallbackTimer.Stop();
-                _radarRevealFallbackTimer.Start();
+                ShowRadarCover();
+                ShowRadarUnavailable();
+                return;
             }
+            // The page reports "radarReady" once the base map has drawn; until then the
+            // cover stays up so a half-loaded map is never revealed. The timer is
+            // only a fallback if that message never arrives.
+            _radarRevealFallbackTimer.Stop();
+            _radarRevealFallbackTimer.Start();
         };
+        if (ReferenceEquals(webView, DashboardRadarWebView))
+            webView.CoreWebView2.NavigationStarting += (_, e) => _radarNavigationId = e.NavigationId;
         webView.CoreWebView2.SetVirtualHostNameToFolderMapping("forecastcenter.example", folder, Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.Allow);
         webView.Source = await GetRadarSourceAsync(ReferenceEquals(webView, DashboardRadarWebView));
         LogRadarStartup($"Navigation requested for {target}: {webView.Source}.");
@@ -2161,12 +2249,12 @@ public sealed partial class MainWindow : Window
             }
             if (type == "radarReady")
             {
-                if (ReferenceEquals(source, DashboardRadarWebView))
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        _radarRevealFallbackTimer.Stop();
-                        HideLoadingOverlay(DashboardRadarLoading);
-                    });
+                // Without a navigation, or from another address, this is the previous location's map finishing late.
+                if (ReferenceEquals(source, DashboardRadarWebView) && _radarNavigationId is not null && new Uri(e.Source) == source.Source)
+                {
+                    _radarRevealFallbackTimer.Stop();
+                    LiftRadarCover();
+                }
                 return;
             }
             if (type == "radarHover")

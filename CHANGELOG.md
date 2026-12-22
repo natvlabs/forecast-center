@@ -2,6 +2,19 @@
 
 Notable user-facing changes to Forecast Center are recorded here. GitHub Releases contain matching downloadable installer notes.
 
+## 1.0.8 - 2026-12-22
+
+### Improved
+
+- The dashboard glides into place when the app opens, one section after another, instead of appearing all at once.
+- The radar map fades in and settles once it is ready, and no longer shows half-drawn behind its loading message.
+- Both follow the Windows animation effects setting.
+
+### Fixed
+
+- Fixed the small forecast cards briefly overlapping while the app opens.
+- The radar card now says when the radar is unavailable or slow to start instead of always showing "Initializing live radar".
+
 ## 1.0.7 - 2026-12-22
 
 ### Improved

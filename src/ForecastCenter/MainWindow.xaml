@@ -26,7 +26,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
-                        <Grid>
+                        <Grid x:Name="DashboardHeader">
                             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                             <StackPanel>
                                 <TextBlock Text="{x:Bind ViewModel.LocationName, Mode=OneWay}" Style="{StaticResource TitleTextBlockStyle}" />
@@ -111,7 +111,7 @@
                                 </Border>
                             </Grid>
                         </Grid>
-                        <StackPanel Grid.Row="6" Margin="0,24,0,0" Spacing="10">
+                        <StackPanel x:Name="HourlySection" Grid.Row="6" Margin="0,24,0,0" Spacing="10">
                             <TextBlock Text="Hourly forecast" Style="{StaticResource SubtitleTextBlockStyle}" />
                             <Grid x:Name="HourlyCarouselHost" SizeChanged="ForecastCarouselHost_SizeChanged">
                                 <ScrollViewer x:Name="HourlyScroller" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Hidden" PointerWheelChanged="ForecastScroller_PointerWheelChanged" Loaded="ForecastScroller_Loaded" ViewChanged="ForecastScroller_ViewChanged">
@@ -135,7 +135,7 @@
                                 </Grid>
                             </Border>
                         </StackPanel>
-                        <StackPanel Grid.Row="7" Margin="0,24,0,0" Spacing="10">
+                        <StackPanel x:Name="DailySection" Grid.Row="7" Margin="0,24,0,0" Spacing="10">
                             <TextBlock Text="10-day forecast" Style="{StaticResource SubtitleTextBlockStyle}" />
                             <Grid x:Name="DailyCarouselHost" SizeChanged="ForecastCarouselHost_SizeChanged">
                                 <ScrollViewer x:Name="DailyScroller" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Hidden" PointerWheelChanged="ForecastScroller_PointerWheelChanged" Loaded="ForecastScroller_Loaded" ViewChanged="ForecastScroller_ViewChanged">
