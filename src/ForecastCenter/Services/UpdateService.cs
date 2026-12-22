@@ -20,22 +20,22 @@ public sealed class UpdateService
     private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(24);
     private readonly HttpClient _http;
     private readonly string _cachePath;
-    private UpdateCache _cache;
+    private UpdateCache? _cache;
 
     public UpdateService(HttpClient? http = null, string? cachePath = null)
     {
-        _http = http ?? new HttpClient();
-        if (!_http.DefaultRequestHeaders.UserAgent.Any())
+        _http = http ?? HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(15));
+        if (http is not null && !_http.DefaultRequestHeaders.UserAgent.Any())
             _http.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
         _cachePath = cachePath ?? Path.Combine(AppIdentity.DataRoot, "update-status.json");
-        _cache = LoadCache();
     }
 
     public async Task<UpdateStatus> CheckAsync(bool force = false, CancellationToken cancellationToken = default)
     {
+        var cache = await EnsureCacheLoadedAsync();
         var installed = InstalledVersion();
-        if (!force && _cache.Latest is not null && DateTimeOffset.UtcNow - _cache.CheckedAt < CheckInterval)
-            return CreateStatus(installed, _cache, false, false);
+        if (!force && cache.Latest is not null && DateTimeOffset.UtcNow - cache.CheckedAt < CheckInterval)
+            return CreateStatus(installed, cache, false, false);
 
         try
         {
@@ -46,25 +46,26 @@ public sealed class UpdateService
             var latest = candidates.Where(release => !release.Prerelease)
                 .MaxBy(release => ParseVersion(release.TagName))
                 ?? candidates.MaxBy(release => ParseVersion(release.TagName));
-            _cache = _cache with { CheckedAt = DateTimeOffset.UtcNow, Latest = latest };
+            _cache = cache with { CheckedAt = DateTimeOffset.UtcNow, Latest = latest };
             await SaveAsync();
             return CreateStatus(installed, _cache, force, false);
         }
-        catch when (_cache.Latest is not null)
+        catch when (cache.Latest is not null)
         {
-            return CreateStatus(installed, _cache, force, true);
+            return CreateStatus(installed, cache, force, true);
         }
     }
 
     public async Task RemindLaterAsync()
     {
-        _cache = _cache with { RemindAfter = DateTimeOffset.UtcNow.AddDays(1) };
+        _cache = (await EnsureCacheLoadedAsync()) with { RemindAfter = DateTimeOffset.UtcNow.AddDays(1) };
         await SaveAsync();
     }
 
     public async Task SkipVersionAsync(string version)
     {
-        _cache = _cache with { SkippedVersion = _cache.Latest?.TagName ?? version, RemindAfter = null };
+        var cache = await EnsureCacheLoadedAsync();
+        _cache = cache with { SkippedVersion = cache.Latest?.TagName ?? version, RemindAfter = null };
         await SaveAsync();
     }
 
@@ -84,16 +85,17 @@ public sealed class UpdateService
             stale);
     }
 
-    private UpdateCache LoadCache()
-    {
-        try { return File.Exists(_cachePath) ? JsonSerializer.Deserialize<UpdateCache>(File.ReadAllText(_cachePath)) ?? new() : new(); }
-        catch { return new(); }
-    }
+    private async Task<UpdateCache> EnsureCacheLoadedAsync() =>
+        _cache ??= await Task.Run(() =>
+        {
+            try { return File.Exists(_cachePath) ? JsonSerializer.Deserialize<UpdateCache>(File.ReadAllText(_cachePath)) ?? new() : new(); }
+            catch { return new(); }
+        });
 
     private async Task SaveAsync()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_cachePath)!);
-        await File.WriteAllTextAsync(_cachePath, JsonSerializer.Serialize(_cache, new JsonSerializerOptions { WriteIndented = true }));
+        await File.WriteAllTextAsync(_cachePath, JsonSerializer.Serialize(_cache ?? new(), new JsonSerializerOptions { WriteIndented = true }));
     }
 
     private static Version InstalledVersion() => Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);

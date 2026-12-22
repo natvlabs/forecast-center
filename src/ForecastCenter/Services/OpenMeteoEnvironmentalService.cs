@@ -37,8 +37,11 @@ public sealed class OpenMeteoEnvironmentalService(HttpClient http)
                 response.Current.Pm25,
                 DateTime.Parse(response.Current.Time));
 
-            Directory.CreateDirectory(_cacheFolder);
-            await File.WriteAllTextAsync(cachePath, JsonSerializer.Serialize(snapshot), ct);
+            await Task.Run(async () =>
+            {
+                Directory.CreateDirectory(_cacheFolder);
+                await File.WriteAllTextAsync(cachePath, JsonSerializer.Serialize(snapshot), ct);
+            }, ct);
             return snapshot;
         }
         catch when (!ct.IsCancellationRequested && File.Exists(cachePath))

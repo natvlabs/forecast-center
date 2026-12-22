@@ -75,17 +75,29 @@ public sealed partial class MainWindow : Window
     private Windows.Graphics.SizeInt32 _lastRestoredWindowSize;
     private readonly string _windowStatePath = Path.Combine(AppIdentity.DataRoot, "window-state.json");
     private readonly string _radarStartupLogPath = Path.Combine(AppIdentity.DataRoot, "radar-startup.log");
-    private Task<Microsoft.Web.WebView2.Core.CoreWebView2Environment>? _webViewEnvironmentTask;
     private ToolTip? _activeForecastToolTip;
     private FrameworkElement? _activeForecastToolTipOwner;
     private bool _forecastPagerUpdateQueued;
-    private readonly UpdateService _updateService = new();
+    private UpdateService? _updateService;
+    private UpdateService Updates => _updateService ??= new();
     private TextBlock? _updateStatusText;
     private Button? _checkForUpdatesButton;
     private bool _updateDialogOpen;
+    private Task<IReadOnlyList<NoaaObservedRadarFrame>>? _observedPrefetchTask;
+    private string? _observedPrefetchKey;
+    private Task<IReadOnlyList<HrrrRadarFrame>>? _hrrrPrefetchTask;
+    private string? _hrrrPrefetchKey;
+    private Task? _radarTemperatureCacheLoadTask;
+    private WebView2? RadarWebView;
 
     public MainWindow()
     {
+        // Kick off independent disk reads and NOAA observed radar prefetch on background threads
+        // before InitializeComponent so they overlap with XAML construction and WebView2 boot.
+        ViewModel.StartCachePrefetch();
+        _radarTemperatureCacheLoadTask = LoadRadarTemperatureCacheAsync();
+        StartObservedRadarPrefetch(ViewModel.CurrentLocation);
+
         InitializeComponent();
         ViewModel.PropertyChanged += (_, args) =>
         {
@@ -98,10 +110,12 @@ public sealed partial class MainWindow : Window
                 if (_tideStationPicker is not null) _tideStationPicker.ItemsSource = ViewModel.TideStationChoices;
                 SyncTideStationPickers();
             }
+            else if (args.PropertyName == nameof(ViewModel.TideCatalogStatus) && _tideCacheStatusText is not null)
+            {
+                _tideCacheStatusText.Text = ViewModel.TideCatalogStatus;
+            }
         };
         StartLoadingShimmer(RadarLoadingShimmer);
-        StartLoadingShimmer(DashboardSkeletonShimmer);
-        ElementCompositionPreview.GetElementVisual(WeatherPage).Opacity = 0;
         // Keep startup focus off the location picker without removing its normal
         // keyboard focus visual when the user tabs to it later.
         WeatherPage.Loaded += (_, _) =>
@@ -354,11 +368,14 @@ public sealed partial class MainWindow : Window
         // position now and move to the fresh one when it arrives.
         var automaticLocationTask = ViewModel.AutomaticLocation ? ResolveAutomaticLocationAsync() : Task.FromResult<LocationResult?>(null);
 
-        // Saved data paints the dashboard in a few milliseconds on most launches.
+        // Saved data was already prefetched during MainWindow construction; paint it now.
         var hasCachedForecast = await ViewModel.LoadCachedAsync();
+        if (!hasCachedForecast) ShowDashboardSkeletonForColdLaunch();
 
-        // Start the slow, independent pieces together: WebView2 start-up and the
-        // network refresh.
+        // Start all independent slow work in parallel: WebView2 startup, NOAA observed radar,
+        // HRRR future radar (disk cache or NOMADS), and live weather providers.
+        StartObservedRadarPrefetch(ViewModel.CurrentLocation);
+        StartHrrrPrefetch(ViewModel.CurrentLocation);
         var radarTask = InitializeDashboardRadarAsync();
         var initialWeatherLoad = RefreshWeatherAndRadarAsync(refreshRadar: false);
         // Set only now: the stale-refresh handler runs on this same first activation
@@ -367,11 +384,15 @@ public sealed partial class MainWindow : Window
         UpdateForecastLayout(DashboardGrid.ActualWidth);
         RefreshLocationPicker();
         UpdateDefaultLocationButton();
+        SyncTideStationPickers();
 
-        // The skeleton is only a fallback for launches with nothing saved. Yield after
-        // a short cap and let slow data continue populating in place.
-        if (!hasCachedForecast) await Task.WhenAny(initialWeatherLoad, Task.Delay(1100));
-        await RevealDashboardAsync();
+        // When cached weather is already painted, the dashboard is immediately visible on
+        // the first frame with no skeleton delay. Only cold launches wait on the skeleton cap.
+        if (!hasCachedForecast)
+        {
+            await Task.WhenAny(initialWeatherLoad, Task.Delay(1100));
+            await RevealDashboardAsync();
+        }
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, InitializeTrayIcon);
         _ = CheckForUpdatesAfterLaunchAsync();
 
@@ -385,6 +406,68 @@ public sealed partial class MainWindow : Window
         await SyncRadarWithCurrentConditionsAsync();
         await ApplyAutomaticLocationAsync(await automaticLocationTask);
         await radarTask;
+    }
+
+    private void ShowDashboardSkeletonForColdLaunch()
+    {
+        DashboardSkeleton.Visibility = Visibility.Visible;
+        ElementCompositionPreview.GetElementVisual(WeatherPage).Opacity = 0;
+        StartLoadingShimmer(DashboardSkeletonShimmer);
+    }
+
+    private void StartObservedRadarPrefetch(LocationResult location, bool forceFresh = false)
+    {
+        var key = $"{location.Latitude:F2}|{location.Longitude:F2}";
+        // Reuse only an in-flight prefetch; completed tasks must re-enter NoaaObservedRadarService
+        // so its cache TTL and retry-after-empty logic always apply.
+        if (!forceFresh && _observedPrefetchKey == key && _observedPrefetchTask is { IsCompleted: false })
+            return;
+        _observedPrefetchKey = key;
+        _observedPrefetchTask = FetchObservedRadarWithTimeoutAsync(location.Latitude, location.Longitude);
+    }
+
+    private async Task<IReadOnlyList<NoaaObservedRadarFrame>> FetchObservedRadarWithTimeoutAsync(double latitude, double longitude)
+    {
+        try
+        {
+            using var observedTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            return await _observedRadarService.GetFramesAsync(latitude, longitude, observedTimeout.Token);
+        }
+        catch { return []; }
+    }
+
+    private void StartHrrrPrefetch(LocationResult location)
+    {
+        var key = $"{location.Latitude:F2}|{location.Longitude:F2}";
+        // Reuse only an in-flight prefetch; completed tasks must re-enter HrrrRadarService
+        // so its 45-minute TTL and retry-after-empty logic always apply.
+        if (_hrrrPrefetchKey == key && _hrrrPrefetchTask is { IsCompleted: false })
+            return;
+        _hrrrPrefetchKey = key;
+        _hrrrPrefetchTask = FetchHrrrWithTimeoutAsync(location.Latitude, location.Longitude);
+    }
+
+    private async Task<IReadOnlyList<HrrrRadarFrame>> FetchHrrrWithTimeoutAsync(double latitude, double longitude)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+            return await _hrrrRadarService.GetFramesAsync(latitude, longitude, timeout.Token);
+        }
+        catch (Exception ex)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var folder = AppIdentity.DataRoot;
+                    Directory.CreateDirectory(folder);
+                    File.WriteAllText(Path.Combine(folder, "hrrr-radar-status.txt"), $"{DateTimeOffset.Now:O}\nRefresh failed: {ex}");
+                }
+                catch { }
+            });
+            return [];
+        }
     }
 
     private async Task<LocationResult?> ResolveAutomaticLocationAsync()
@@ -446,7 +529,7 @@ public sealed partial class MainWindow : Window
     private IEnumerable<WebView2> RadarWebViews()
     {
         if (DashboardRadarWebView.CoreWebView2 is not null) yield return DashboardRadarWebView;
-        if (RadarWebView.CoreWebView2 is not null) yield return RadarWebView;
+        if (RadarWebView?.CoreWebView2 is not null) yield return RadarWebView;
     }
 
     private async Task InitializeDashboardRadarAsync()
@@ -509,13 +592,17 @@ public sealed partial class MainWindow : Window
 
     private void LogRadarStartup(string message, Exception? exception = null)
     {
-        try
+        var line = $"{DateTimeOffset.Now:O} {(exception is null ? message : $"{message} {exception.GetType().Name}: {exception.Message}")}{Environment.NewLine}";
+        var path = _radarStartupLogPath;
+        _ = Task.Run(() =>
         {
-            Directory.CreateDirectory(AppIdentity.DataRoot);
-            var detail = exception is null ? message : $"{message} {exception.GetType().Name}: {exception.Message}";
-            File.AppendAllText(_radarStartupLogPath, $"{DateTimeOffset.Now:O} {detail}{Environment.NewLine}");
-        }
-        catch { }
+            try
+            {
+                Directory.CreateDirectory(AppIdentity.DataRoot);
+                File.AppendAllText(path, line);
+            }
+            catch { }
+        });
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
@@ -574,57 +661,46 @@ public sealed partial class MainWindow : Window
         if (refreshRadar) await RefreshRadarAsync();
     }
 
-    private async Task RefreshRadarAsync()
+    private Task RefreshRadarAsync() => HydrateRadarAsync(target: null, forceObservedRefresh: true);
+
+    private async Task HydrateRadarAsync(WebView2? target, bool forceObservedRefresh)
     {
         _radarConditionsKey = RadarConditionsKey();
+        var location = ViewModel.CurrentLocation;
+        var locationKey = location.StorageKey;
         var currentTemperatureJson = JsonSerializer.Serialize(ViewModel.Temperature);
-        foreach (var webView in RadarWebViews().ToList())
+        var targets = target is null ? RadarWebViews().ToList() : target.CoreWebView2 is not null ? [target] : [];
+        foreach (var webView in targets)
         {
-            try
-            {
-                await webView.CoreWebView2.ExecuteScriptAsync($"window.setCurrentTemperature?.({currentTemperatureJson});");
-            }
+            if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+            if (webView.CoreWebView2 is null) continue;
+            try { await webView.CoreWebView2.ExecuteScriptAsync($"window.setCurrentTemperature?.({currentTemperatureJson});"); }
             catch { }
         }
-        _ = UpdateNearbyRadarCitiesAsync(ViewModel.CurrentLocation.StorageKey);
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+        _ = UpdateNearbyRadarCitiesAsync(locationKey, target);
 
-        IReadOnlyList<NoaaObservedRadarFrame> observedFrames = [];
-        try
-        {
-            using var observedTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            observedFrames = await _observedRadarService.GetFramesAsync(
-                ViewModel.CurrentLocation.Latitude,
-                ViewModel.CurrentLocation.Longitude,
-                observedTimeout.Token);
-        }
-        catch { }
+        // Run observed and HRRR future radar fetches concurrently (both are already prefetched on launch).
+        StartObservedRadarPrefetch(location, forceFresh: forceObservedRefresh);
+        StartHrrrPrefetch(location);
+        var observedTask = _observedPrefetchTask ?? Task.FromResult<IReadOnlyList<NoaaObservedRadarFrame>>([]);
+        var hrrrTask = _hrrrPrefetchTask ?? Task.FromResult<IReadOnlyList<HrrrRadarFrame>>([]);
+
+        var observedFrames = await observedTask;
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
         var observedScript = await Task.Run(() => $"window.setObservedFrames?.({JsonSerializer.Serialize(observedFrames)});");
-        foreach (var webView in RadarWebViews().ToList())
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+        var observedTargets = target is null ? RadarWebViews().ToList() : target.CoreWebView2 is not null ? [target] : [];
+        foreach (var webView in observedTargets)
         {
+            if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+            if (webView.CoreWebView2 is null) continue;
             try { await webView.CoreWebView2.ExecuteScriptAsync(observedScript); }
             catch { }
         }
 
-        IReadOnlyList<HrrrRadarFrame> forecastFrames = [];
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(50));
-            forecastFrames = await _hrrrRadarService.GetFramesAsync(
-                ViewModel.CurrentLocation.Latitude,
-                ViewModel.CurrentLocation.Longitude,
-                ViewModel.RadarSnowPossible,
-                timeout.Token);
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                var folder = AppIdentity.DataRoot;
-                Directory.CreateDirectory(folder);
-                File.WriteAllText(Path.Combine(folder, "hrrr-radar-status.txt"), $"{DateTimeOffset.Now:O}\nRefresh failed: {ex}");
-            }
-            catch { }
-        }
+        var forecastFrames = await hrrrTask;
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
 
         IReadOnlyList<DateTimeOffset> forecastTimes = [];
         if (forecastFrames.Count == 0)
@@ -632,15 +708,21 @@ public sealed partial class MainWindow : Window
             try { forecastTimes = await _ndfdPrecipitationService.GetValidTimesAsync(); }
             catch { }
         }
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
         // The frames are base64 PNGs (often a few MB); build the scripts off the UI thread.
         var (framesScript, forecastScript) = await Task.Run(() => (
             $"window.setHrrrFrames?.({JsonSerializer.Serialize(forecastFrames)});",
             $"window.setForecastTimes?.({JsonSerializer.Serialize(forecastTimes.Select(time => time.UtcDateTime.ToString("yyyy-MM-ddTHH:mm")))});"));
-        foreach (var webView in RadarWebViews().ToList())
+        if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+        var futureTargets = target is null ? RadarWebViews().ToList() : target.CoreWebView2 is not null ? [target] : [];
+        foreach (var webView in futureTargets)
         {
+            if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
+            if (webView.CoreWebView2 is null) continue;
             try
             {
                 await webView.CoreWebView2.ExecuteScriptAsync(framesScript);
+                if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
                 await webView.CoreWebView2.ExecuteScriptAsync(forecastScript);
             }
             catch { }
@@ -651,7 +733,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            await LoadRadarTemperatureCacheAsync();
+            await (_radarTemperatureCacheLoadTask ?? LoadRadarTemperatureCacheAsync());
             if (ViewModel.CurrentLocation.StorageKey != locationKey) return;
             var cacheKey = $"{locationKey}|{ViewModel.Metric}";
             if (_radarTemperatureCache.TryGetValue(cacheKey, out var cached))
@@ -660,7 +742,7 @@ public sealed partial class MainWindow : Window
 
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
             if (!_radarTemperatureRequests.TryGetValue(cacheKey, out var request))
-                _radarTemperatureRequests[cacheKey] = request = ViewModel.GetNearbyTemperaturesAsync(timeout.Token);
+                _radarTemperatureRequests[cacheKey] = request = ViewModel.GetNearbyTemperaturesAsync(cached?.Cities, timeout.Token);
             IReadOnlyList<NearbyTemperature> cities;
             try { cities = await request; }
             finally { _radarTemperatureRequests.Remove(cacheKey); }
@@ -709,13 +791,22 @@ public sealed partial class MainWindow : Window
     }
 
     private sealed record RadarTemperatureCache(DateTimeOffset SavedAt, List<NearbyTemperature> Cities);
+    private WebView2 EnsureRadarWebView()
+    {
+        if (RadarWebView is not null) return RadarWebView;
+        RadarWebView = new WebView2();
+        RadarWebViewHost.Child = RadarWebView;
+        return RadarWebView;
+    }
+
     private async void OpenRadar_Click(object sender, RoutedEventArgs e)
     {
+        var radarWebView = EnsureRadarWebView();
         ShowPage(RadarPage);
         if (!_radarReady)
         {
             _radarReady = true;
-            await InitializeRadarAsync(RadarWebView);
+            await InitializeRadarAsync(radarWebView);
         }
     }
     private void OpenAlerts_Click(object sender, RoutedEventArgs e) => ShowAlertsPage();
@@ -733,6 +824,7 @@ public sealed partial class MainWindow : Window
     private void ShowSettingsPage(string section)
     {
         EnsureSettingsUi();
+        _ = EnsureTideStationCatalogAndSyncAsync();
         ShowPage(SettingsPage);
         var item = SettingsNav.MenuItems.OfType<NavigationViewItem>()
             .FirstOrDefault(candidate => string.Equals(candidate.Tag as string, section, StringComparison.Ordinal));
@@ -868,9 +960,9 @@ public sealed partial class MainWindow : Window
         {
             var fade = skeletonVisual.Compositor.CreateScalarKeyFrameAnimation();
             fade.InsertKeyFrame(1, 0);
-            fade.Duration = TimeSpan.FromMilliseconds(220);
+            fade.Duration = TimeSpan.FromMilliseconds(180);
             skeletonVisual.StartAnimation(nameof(skeletonVisual.Opacity), fade);
-            await Task.Delay(240);
+            await Task.Delay(190);
         }
         DashboardSkeleton.Visibility = Visibility.Collapsed;
         skeletonVisual.StopAnimation(nameof(skeletonVisual.Opacity));
@@ -1013,8 +1105,10 @@ public sealed partial class MainWindow : Window
 
     private async Task ReloadRadarLocationsAsync()
     {
+        StartObservedRadarPrefetch(ViewModel.CurrentLocation, forceFresh: true);
+        StartHrrrPrefetch(ViewModel.CurrentLocation);
         if (DashboardRadarWebView.CoreWebView2 is not null) DashboardRadarWebView.Source = await GetRadarSourceAsync(true);
-        if (_radarReady && RadarWebView.CoreWebView2 is not null) RadarWebView.Source = await GetRadarSourceAsync(false);
+        if (_radarReady && RadarWebView?.CoreWebView2 is not null) RadarWebView.Source = await GetRadarSourceAsync(false);
     }
     private void ForecastScroll_Tapped(object sender, TappedRoutedEventArgs e)
     {
@@ -1465,6 +1559,7 @@ public sealed partial class MainWindow : Window
         _globalTideStationToggle.Toggled += GlobalTideStationToggle_Toggled;
         _tideStationPicker = new ComboBox { ItemsSource = ViewModel.TideStationChoices, DisplayMemberPath = nameof(TideStationChoice.DisplayName), Width = 280, VerticalAlignment = VerticalAlignment.Center };
         _tideStationPicker.SelectedItem = ViewModel.TideStationChoices.FirstOrDefault(choice => choice.Id == ViewModel.TideStationId) ?? ViewModel.TideStationChoices[0];
+        _tideStationPicker.DropDownOpened += TideStationPicker_DropDownOpened;
         _tideStationPicker.SelectionChanged += TideStationPicker_SelectionChanged;
         TideSettingsHost.Children.Add(SettingsRow("ms-appx:///Assets/metrics/tides.svg", teal, "Tide station", "Automatic picks the nearest NOAA station.", _tideStationPicker));
         TideSettingsHost.Children.Add(SettingsRow("\uE8EB", teal, "Use one station everywhere", "Keep this tide station for every weather location.", _globalTideStationToggle));
@@ -1638,7 +1733,7 @@ public sealed partial class MainWindow : Window
         if (showCurrentStatus && _updateStatusText is not null) _updateStatusText.Text = "Checking for updates…";
         try
         {
-            var status = await _updateService.CheckAsync(force);
+            var status = await Updates.CheckAsync(force);
             // Settings is built on first open, so remember the result for it.
             _lastUpdateStatus = status.UpdateAvailable
                 ? $"Version {status.LatestVersion} is available."
@@ -1682,9 +1777,9 @@ public sealed partial class MainWindow : Window
             if (result == ContentDialogResult.Primary && status.ReleaseUri is not null)
                 await Windows.System.Launcher.LaunchUriAsync(status.ReleaseUri);
             else if (result == ContentDialogResult.Secondary)
-                await _updateService.RemindLaterAsync();
+                await Updates.RemindLaterAsync();
             else if (status.LatestVersion is not null)
-                await _updateService.SkipVersionAsync(status.LatestVersion);
+                await Updates.SkipVersionAsync(status.LatestVersion);
         }
         finally { _updateDialogOpen = false; }
     }
@@ -1865,10 +1960,35 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    private async void TideStationPicker_DropDownOpened(object? sender, object e)
+    {
+        await EnsureTideStationCatalogAndSyncAsync();
+    }
+
+    private async Task EnsureTideStationCatalogAndSyncAsync()
+    {
+        try
+        {
+            await ViewModel.EnsureTideStationCatalogLoadedAsync();
+            SyncTideStationPickers();
+            if (_tideCacheStatusText is not null) _tideCacheStatusText.Text = ViewModel.TideCatalogStatus;
+        }
+        catch { }
+    }
+
     private void SyncTideStationPickersCore()
     {
-        var index = ViewModel.TideStationChoices.ToList().FindIndex(item => item.Id == ViewModel.TideStationId);
-        if (index < 0) index = 0;
+        var index = 0;
+        var targetId = ViewModel.TideStationId;
+        var choices = ViewModel.TideStationChoices;
+        for (var i = 0; i < choices.Count; i++)
+        {
+            if (choices[i].Id == targetId)
+            {
+                index = i;
+                break;
+            }
+        }
         DashboardTideStationPicker.SelectedIndex = index;
         if (_tideStationPicker is not null) _tideStationPicker.SelectedIndex = index;
         if (_globalTideStationToggle is not null) _globalTideStationToggle.IsOn = ViewModel.UseGlobalTideStation;
@@ -1967,9 +2087,9 @@ public sealed partial class MainWindow : Window
             var animation = visual.Compositor.CreateScalarKeyFrameAnimation();
             animation.InsertKeyFrame(0, 1f);
             animation.InsertKeyFrame(1, 0f);
-            animation.Duration = TimeSpan.FromMilliseconds(260);
+            animation.Duration = TimeSpan.FromMilliseconds(160);
             visual.StartAnimation("Opacity", animation);
-            await Task.Delay(280);
+            await Task.Delay(175);
             if (_overlayVersions.GetValueOrDefault(overlay) != version) return;
         }
         overlay.Visibility = Visibility.Collapsed;
@@ -1984,12 +2104,9 @@ public sealed partial class MainWindow : Window
         var folder = Path.Combine(AppContext.BaseDirectory, "Assets");
         var target = ReferenceEquals(webView, DashboardRadarWebView) ? "dashboard" : "radar page";
         LogRadarStartup($"Starting {target}; control loaded={webView.IsLoaded}.");
-        var runtimeVersion = Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString();
-        LogRadarStartup($"WebView2 Runtime detected: {runtimeVersion}.");
+        var environmentTask = App.EnsureWebViewEnvironment();
         await WaitForWebViewLoadedAsync(webView).WaitAsync(TimeSpan.FromSeconds(8));
-        LogRadarStartup($"The {target} WebView2 control is loaded.");
-        _webViewEnvironmentTask ??= CreateWebViewEnvironmentAsync();
-        await webView.EnsureCoreWebView2Async(await _webViewEnvironmentTask);
+        await webView.EnsureCoreWebView2Async(await environmentTask);
         LogRadarStartup($"CoreWebView2 created for {target}.");
         webView.DefaultBackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
         webView.CoreWebView2.WebMessageReceived += (_, e) => RadarWebMessageReceived(webView, e);
@@ -2004,9 +2121,8 @@ public sealed partial class MainWindow : Window
                 _radarRevealFallbackTimer.Stop();
                 _radarRevealFallbackTimer.Start();
             }
-            if (e.IsSuccess) _ = RefreshRadarAsync();
         };
-        webView.CoreWebView2.SetVirtualHostNameToFolderMapping("forecastcenter.local", folder, Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.Allow);
+        webView.CoreWebView2.SetVirtualHostNameToFolderMapping("forecastcenter.example", folder, Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind.Allow);
         webView.Source = await GetRadarSourceAsync(ReferenceEquals(webView, DashboardRadarWebView));
         LogRadarStartup($"Navigation requested for {target}: {webView.Source}.");
     }
@@ -2025,18 +2141,10 @@ public sealed partial class MainWindow : Window
         return completion.Task;
     }
 
-    private static async Task<Microsoft.Web.WebView2.Core.CoreWebView2Environment> CreateWebViewEnvironmentAsync()
-    {
-        return await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateWithOptionsAsync(
-            "",
-            Path.Combine(AppIdentity.DataRoot, "WebView2"),
-            new Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions());
-    }
-
     private Task<Uri> GetRadarSourceAsync(bool dashboard)
     {
         var mapTheme = ResolveMapTheme(ViewModel.Theme);
-        var source = new Uri($"https://forecastcenter.local/radar.html?lat={ViewModel.CurrentLocation.Latitude}&lon={ViewModel.CurrentLocation.Longitude}&theme={mapTheme}&ct={Uri.EscapeDataString(ViewModel.Temperature)}&snow={(ViewModel.RadarSnowPossible ? 1 : 0)}&dashboard={(dashboard ? 1 : 0)}&ft=&cities=%5B%5D");
+        var source = new Uri($"https://forecastcenter.example/radar.html?lat={ViewModel.CurrentLocation.Latitude}&lon={ViewModel.CurrentLocation.Longitude}&theme={mapTheme}&ct={Uri.EscapeDataString(ViewModel.Temperature)}&snow={(ViewModel.RadarSnowPossible ? 1 : 0)}&dashboard={(dashboard ? 1 : 0)}&ft=&cities=%5B%5D");
         return Task.FromResult(source);
     }
 
@@ -2046,6 +2154,11 @@ public sealed partial class MainWindow : Window
         {
             using var message = JsonDocument.Parse(e.TryGetWebMessageAsString());
             var type = message.RootElement.GetProperty("type").GetString();
+            if (type == "radarDomReady")
+            {
+                DispatcherQueue.TryEnqueue(() => _ = HydrateRadarAsync(source, forceObservedRefresh: false));
+                return;
+            }
             if (type == "radarReady")
             {
                 if (ReferenceEquals(source, DashboardRadarWebView))

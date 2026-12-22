@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.Collections.Concurrent;
+using System.Text.Json;
 using GribSharp;
 
 namespace ForecastCenter.Services;
@@ -11,31 +12,45 @@ public sealed record HrrrRadarFrame(DateTimeOffset Time, string Image, double[][
 /// <summary>Downloads a small NOAA HRRR composite-reflectivity region and renders it for Leaflet.</summary>
 public sealed class HrrrRadarService
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(18) };
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(45);
+    private const int MaxDiskCacheFiles = 2;
+    private readonly HttpClient _http;
+    private readonly string _cacheFolder;
     private readonly Dictionary<string, CacheEntry> _cache = [];
     private readonly Dictionary<string, Task<IReadOnlyList<HrrrRadarFrame>>> _inFlight = [];
     private readonly object _sync = new();
+    private readonly SemaphoreSlim _diskCacheGate = new(1, 1);
 
-    public HrrrRadarService() => _http.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
+    public HrrrRadarService(HttpClient? http = null, string? cacheFolder = null)
+    {
+        _http = http ?? HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(18));
+        _cacheFolder = cacheFolder ?? Path.Combine(AppIdentity.DataRoot, "cache", "hrrr");
+    }
 
     public Task<IReadOnlyList<HrrrRadarFrame>> GetFramesAsync(
         double latitude,
         double longitude,
-        bool snowPalette,
         CancellationToken cancellationToken = default)
     {
         if (latitude is < 21 or > 52 || longitude is < -135 or > -60) return Task.FromResult<IReadOnlyList<HrrrRadarFrame>>([]);
 
-        var key = $"{Math.Round(latitude, 1)}|{Math.Round(longitude, 1)}|{snowPalette}";
+        var key = CacheKey(latitude, longitude);
         lock (_sync)
         {
-            if (_cache.TryGetValue(key, out var cached) && DateTimeOffset.UtcNow - cached.SavedAt < TimeSpan.FromMinutes(45))
-                return Task.FromResult(cached.Frames);
+            if (_cache.TryGetValue(key, out var cached) && DateTimeOffset.UtcNow - cached.SavedAt < CacheTtl)
+            {
+                var usable = FilterUsableFrames(cached.Frames);
+                if (usable.Count > 0)
+                {
+                    TouchDiskCache(key);
+                    return Task.FromResult<IReadOnlyList<HrrrRadarFrame>>(usable);
+                }
+            }
             // Overlapping refreshes (radar navigation plus a weather refresh) share one download.
             if (_inFlight.TryGetValue(key, out var pending)) return pending;
             // Run the whole fetch on the thread pool: GRIB decoding and PNG encoding are
             // CPU-heavy and previously resumed on the UI thread after each download.
-            var task = Task.Run(() => FetchFramesAsync(latitude, longitude, snowPalette, key, cancellationToken), cancellationToken);
+            var task = Task.Run(() => FetchFramesAsync(latitude, longitude, key, cancellationToken), cancellationToken);
             _inFlight[key] = task;
             return task;
         }
@@ -44,30 +59,41 @@ public sealed class HrrrRadarService
     private async Task<IReadOnlyList<HrrrRadarFrame>> FetchFramesAsync(
         double latitude,
         double longitude,
-        bool snowPalette,
         string key,
         CancellationToken cancellationToken)
     {
-        try { return await FetchFramesCoreAsync(latitude, longitude, snowPalette, key, cancellationToken); }
+        try { return await FetchFramesCoreAsync(latitude, longitude, key, cancellationToken); }
         finally { lock (_sync) _inFlight.Remove(key); }
     }
 
     private async Task<IReadOnlyList<HrrrRadarFrame>> FetchFramesCoreAsync(
         double latitude,
         double longitude,
-        bool snowPalette,
         string key,
         CancellationToken cancellationToken)
     {
+        var disk = await TryLoadDiskCacheAsync(key);
+        if (disk is not null && DateTimeOffset.UtcNow - disk.SavedAt < CacheTtl)
+        {
+            var validDisk = FilterUsableFrames(disk.Frames);
+            if (validDisk.Count > 0)
+            {
+                lock (_sync) _cache[key] = new(disk.SavedAt, validDisk);
+                TouchDiskCache(key);
+                return validDisk;
+            }
+        }
+
         var bounds = GetBounds(latitude, longitude);
         CacheEntry? cached;
         lock (_sync) _cache.TryGetValue(key, out cached);
+        cached ??= disk;
 
         var probe = await FindLatestCycleAsync(bounds, cancellationToken);
         if (probe is null)
         {
             WriteDiagnostic("No available HRRR cycle was found.");
-            return cached?.Frames ?? [];
+            return cached is null ? [] : FilterUsableFrames(cached.Frames);
         }
 
         var errors = new ConcurrentBag<string>();
@@ -75,11 +101,11 @@ public sealed class HrrrRadarService
         {
             try
             {
-                await Task.Delay((hour - 1) * 90, cancellationToken);
+                if (hour > 1) await Task.Delay((hour - 1) * 35, cancellationToken);
                 var bytes = hour == 1
                     ? probe.FirstHour
                     : await _http.GetByteArrayAsync(BuildUrl(probe.Cycle, hour, bounds), cancellationToken);
-                return Decode(bytes, bounds, snowPalette);
+                return Decode(bytes, bounds);
             }
             catch (Exception ex)
             {
@@ -88,26 +114,93 @@ public sealed class HrrrRadarService
             }
         });
         var groups = await Task.WhenAll(downloads);
-        var now = DateTimeOffset.UtcNow.AddMinutes(-5);
-        var through = DateTimeOffset.UtcNow.AddHours(6.25);
-        var frames = groups.SelectMany(group => group)
-            .Where(frame => frame.Time >= now && frame.Time <= through)
-            .GroupBy(frame => frame.Time)
-            .Select(group => group.First())
-            .OrderBy(frame => frame.Time)
-            .ToList();
+        var frames = FilterUsableFrames(groups.SelectMany(group => group));
         WriteDiagnostic($"Cycle {probe.Cycle:yyyy-MM-dd HH}Z; decoded {groups.Sum(group => group.Count)}; " +
                         $"usable {frames.Count}; errors: {(errors.IsEmpty ? "none" : string.Join(" | ", errors))}");
 
         if (frames.Count > 0)
         {
+            var entry = new CacheEntry(DateTimeOffset.UtcNow, frames);
             lock (_sync)
             {
-                _cache[key] = new(DateTimeOffset.UtcNow, frames);
+                _cache[key] = entry;
                 while (_cache.Count > 8) _cache.Remove(_cache.OrderBy(pair => pair.Value.SavedAt).First().Key);
             }
+            SaveDiskCache(key, entry);
         }
-        return frames.Count > 0 ? frames : (cached?.Frames ?? []);
+        return frames.Count > 0 ? frames : (cached is null ? [] : FilterUsableFrames(cached.Frames));
+    }
+
+    private static List<HrrrRadarFrame> FilterUsableFrames(IEnumerable<HrrrRadarFrame>? source)
+    {
+        if (source is null) return [];
+        var now = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var through = DateTimeOffset.UtcNow.AddHours(6.25);
+        return source
+            .Where(frame => frame is not null && !string.IsNullOrEmpty(frame.Image) && frame.Bounds is not null && frame.Time >= now && frame.Time <= through)
+            .GroupBy(frame => frame.Time)
+            .Select(group => group.First())
+            .OrderBy(frame => frame.Time)
+            .ToList();
+    }
+
+    private static string CacheKey(double latitude, double longitude) =>
+        $"{Math.Round(latitude, 1).ToString("0.0", CultureInfo.InvariantCulture)}_{Math.Round(longitude, 1).ToString("0.0", CultureInfo.InvariantCulture)}";
+
+    private string DiskCachePath(string key) => Path.Combine(_cacheFolder, $"{key}.json");
+
+    private async Task<CacheEntry?> TryLoadDiskCacheAsync(string key)
+    {
+        var path = DiskCachePath(key);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var entry = JsonSerializer.Deserialize<CacheEntry>(await File.ReadAllTextAsync(path));
+            return entry is { Frames: not null } ? entry : null;
+        }
+        catch { return null; }
+    }
+
+    private void TouchDiskCache(string key)
+    {
+        var path = DiskCachePath(key);
+        _ = Task.Run(async () =>
+        {
+            await _diskCacheGate.WaitAsync();
+            try
+            {
+                // LastWriteTimeUtc tracks LRU eviction order; freshness is checked via CacheEntry.SavedAt.
+                if (File.Exists(path)) File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+            }
+            catch { }
+            finally { _diskCacheGate.Release(); }
+        });
+    }
+
+    private void SaveDiskCache(string key, CacheEntry entry)
+    {
+        var path = DiskCachePath(key);
+        _ = Task.Run(async () =>
+        {
+            await _diskCacheGate.WaitAsync();
+            try
+            {
+                Directory.CreateDirectory(_cacheFolder);
+                await File.WriteAllTextAsync(path, JsonSerializer.Serialize(entry));
+                var files = new DirectoryInfo(_cacheFolder)
+                    .EnumerateFiles("*.json")
+                    .OrderByDescending(file => file.LastWriteTimeUtc)
+                    .Skip(MaxDiskCacheFiles)
+                    .ToList();
+                foreach (var stale in files)
+                {
+                    try { stale.Delete(); }
+                    catch { }
+                }
+            }
+            catch { }
+            finally { _diskCacheGate.Release(); }
+        });
     }
 
     private async Task<CycleProbe?> FindLatestCycleAsync(RadarBounds bounds, CancellationToken cancellationToken)
@@ -138,7 +231,7 @@ public sealed class HrrrRadarService
                $"&toplat={bounds.North.ToString(culture)}&bottomlat={bounds.South.ToString(culture)}";
     }
 
-    private static IReadOnlyList<HrrrRadarFrame> Decode(byte[] bytes, RadarBounds bounds, bool snowPalette)
+    private static IReadOnlyList<HrrrRadarFrame> Decode(byte[] bytes, RadarBounds bounds)
     {
         PatchLambertGridTemplate(bytes);
         var file = Grib2Parser.ParseFile(bytes);
@@ -168,15 +261,18 @@ public sealed class HrrrRadarService
     {
         using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-        var pixels = new byte[Math.Abs(data.Stride) * height];
+        var stride = Math.Abs(data.Stride);
+        var pixels = new byte[stride * height];
         for (var y = 0; y < height; y++)
         {
-            var sourceRow = height - y - 1;
+            var sourceRowOffset = (height - y - 1) * width;
+            var targetRowOffset = y * stride;
             for (var x = 0; x < width; x++)
             {
-                var value = values[sourceRow * width + x];
+                var value = values[sourceRowOffset + x];
+                if (float.IsNaN(value) || value < 5) continue;
                 var color = ReflectivityColor(value);
-                var target = y * data.Stride + x * 4;
+                var target = targetRowOffset + x * 4;
                 pixels[target] = color.B;
                 pixels[target + 1] = color.G;
                 pixels[target + 2] = color.R;
@@ -187,12 +283,11 @@ public sealed class HrrrRadarService
         bitmap.UnlockBits(data);
         using var stream = new MemoryStream();
         bitmap.Save(stream, ImageFormat.Png);
-        return "data:image/png;base64," + Convert.ToBase64String(stream.ToArray());
+        return "data:image/png;base64," + Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
     }
 
     private static Color ReflectivityColor(float dbz)
     {
-        if (float.IsNaN(dbz) || dbz < 5) return Color.Transparent;
         var alpha = (byte)Math.Clamp(125 + (dbz - 5) * 2.4, 125, 230);
         if (dbz < 10) return Color.FromArgb(alpha, 4, 233, 231);
         if (dbz < 15) return Color.FromArgb(alpha, 1, 160, 246);
@@ -220,12 +315,15 @@ public sealed class HrrrRadarService
 
     private static void WriteDiagnostic(string message)
     {
-        try
+        _ = Task.Run(() =>
         {
-            var folder = AppIdentity.DataRoot;
-            Directory.CreateDirectory(folder);
-            File.WriteAllText(Path.Combine(folder, "hrrr-radar-status.txt"), $"{DateTimeOffset.Now:O}\n{message}");
-        }
-        catch { }
+            try
+            {
+                var folder = AppIdentity.DataRoot;
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder, "hrrr-radar-status.txt"), $"{DateTimeOffset.Now:O}\n{message}");
+            }
+            catch { }
+        });
     }
 }

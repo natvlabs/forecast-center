@@ -1,5 +1,5 @@
 #define MyAppName "Forecast Center"
-#define MyAppVersion "1.0.6"
+#define MyAppVersion "1.0.7"
 #define MyAppPublisher "Forecast Center contributors"
 #define MyAppExeName "ForecastCenter.Public.exe"
 
@@ -36,6 +36,9 @@ Source: "..\release\Forecast Center Public\*"; DestDir: "{app}"; Excludes: "Fore
 Source: "dependencies\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [InstallDelete]
+; Weather art was SVG through 1.0.6. The app now ships only Assets\weather\rendered.
+Type: filesandordirs; Name: "{app}\Assets\weather\conditions"
+Type: filesandordirs; Name: "{app}\Assets\weather\condition-underlays"
 Type: filesandordirs; Name: "{app}\ForecastCenter.Public.exe.WebView2"
 
 [UninstallDelete]

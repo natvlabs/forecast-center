@@ -7,6 +7,7 @@ namespace ForecastCenter;
 public sealed partial class RiskScale : UserControl
 {
     private readonly ToolTip _toolTip = new();
+    private string? _renderedKind;
     public static readonly DependencyProperty ValueProperty = DependencyProperty.Register(
         nameof(Value), typeof(double), typeof(RiskScale), new PropertyMetadata(0d, Changed));
     public static readonly DependencyProperty KindProperty = DependencyProperty.Register(
@@ -35,10 +36,14 @@ public sealed partial class RiskScale : UserControl
             "Comfort" => (30d, 80d, ComfortStops()),
             _ => (0d, 11d, UvStops())
         };
-        var brush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, .5), EndPoint = new Windows.Foundation.Point(1, .5) };
-        foreach (var (offset, color) in stops)
-            brush.GradientStops.Add(new GradientStop { Offset = offset, Color = Color(color) });
-        ScaleTrack.Background = brush;
+        if (_renderedKind != Kind)
+        {
+            _renderedKind = Kind;
+            var brush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, .5), EndPoint = new Windows.Foundation.Point(1, .5) };
+            foreach (var (offset, color) in stops)
+                brush.GradientStops.Add(new GradientStop { Offset = offset, Color = Color(color) });
+            ScaleTrack.Background = brush;
+        }
         var position = Math.Clamp((Value - minimum) / (maximum - minimum), 0, 1);
         Canvas.SetLeft(ScaleMarker, position * Math.Max(0, ScaleRoot.ActualWidth - ScaleMarker.Width));
         _toolTip.Content = Kind switch

@@ -19,8 +19,10 @@ public partial class MainViewModel : ObservableObject
     private readonly NoaaTideService _tides;
     private CancellationTokenSource? _loadCts;
     private int _loadGeneration;
+    private int _liveAppliedGeneration;
+    private Task<CachedDashboardData>? _prefetchedCacheTask;
     private (string LocationKey, IReadOnlyDictionary<DateOnly, string> Values) _narrativeCache = ("", new Dictionary<DateOnly, string>());
-    private static readonly Dictionary<string, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource> ArtworkCache = [];
+    private static readonly Dictionary<string, Microsoft.UI.Xaml.Media.Imaging.BitmapImage> ArtworkCache = [];
 
     [ObservableProperty] private bool isBusy;
     [ObservableProperty] private string locationName = "";
@@ -29,8 +31,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string conditionGlyph = "·";
     [ObservableProperty] private Microsoft.UI.Xaml.Visibility conditionGlyphVisibility = Microsoft.UI.Xaml.Visibility.Visible;
     [ObservableProperty] private Microsoft.UI.Xaml.Visibility heroArtworkVisibility = Microsoft.UI.Xaml.Visibility.Collapsed;
-    [ObservableProperty] private Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? heroArtwork;
-    [ObservableProperty] private Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? heroArtworkUnderlay;
+    [ObservableProperty] private Microsoft.UI.Xaml.Media.Imaging.BitmapImage? heroArtwork;
     [ObservableProperty] private string feelsLike = "Feels like --°";
     [ObservableProperty] private string highLow = "H: --°  L: --°";
     [ObservableProperty] private string forecastSummary = "Forecast details will appear after the first update.";
@@ -134,8 +135,7 @@ public partial class MainViewModel : ObservableObject
 
     public MainViewModel()
     {
-        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
+        var http = HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(15));
         var openMeteo = new OpenMeteoService(http);
         _openMeteo = openMeteo;
         _environment = new OpenMeteoEnvironmentalService(http);
@@ -159,6 +159,26 @@ public partial class MainViewModel : ObservableObject
     public Task<IReadOnlyList<NearbyTemperature>> GetNearbyTemperaturesAsync(CancellationToken ct = default) =>
         _openMeteo.GetNearbyTemperaturesAsync(CurrentLocation, Metric, ct);
 
+    public Task<IReadOnlyList<NearbyTemperature>> GetNearbyTemperaturesAsync(IReadOnlyList<NearbyTemperature>? knownCities, CancellationToken ct = default) =>
+        _openMeteo.GetNearbyTemperaturesAsync(CurrentLocation, Metric, knownCities, ct);
+
+    /// <summary>Begins reading cached dashboard data off-thread so it overlaps with window construction.</summary>
+    public void StartCachePrefetch()
+    {
+        _prefetchedCacheTask ??= ReadCachedDataAsync(CurrentLocation);
+    }
+
+    private async Task<CachedDashboardData> ReadCachedDataAsync(LocationResult location)
+    {
+        var weatherTask = _weather.TryGetCachedAsync(location, Metric, maxAge: TimeSpan.FromHours(12));
+        var narrativesTask = _narratives.TryGetCachedAsync(location);
+        var environmentTask = _environment.TryGetCachedAsync(location);
+        var tidesTask = _tides.TryGetCachedAsync(location, TideStationId);
+        await Task.WhenAll(weatherTask, narrativesTask, environmentTask, tidesTask);
+        var (nearTides, tideSnapshot) = tidesTask.Result;
+        return new(location, weatherTask.Result, narrativesTask.Result, environmentTask.Result, nearTides, tideSnapshot);
+    }
+
     /// <summary>
     /// Paints the dashboard from the last saved data (no network). Returns false when
     /// nothing recent enough is saved for the current location.
@@ -166,24 +186,22 @@ public partial class MainViewModel : ObservableObject
     public async Task<bool> LoadCachedAsync()
     {
         var location = CurrentLocation;
-        var weatherTask = _weather.TryGetCachedAsync(location, Metric, maxAge: TimeSpan.FromHours(12));
-        var narrativesTask = _narratives.TryGetCachedAsync(location);
-        var environmentTask = _environment.TryGetCachedAsync(location);
-        var tidesTask = _tides.TryGetCachedAsync(location, TideStationId);
-        await Task.WhenAll(weatherTask, narrativesTask, environmentTask, tidesTask);
-        if (!SameLocation(location, CurrentLocation) || weatherTask.Result is not { } snapshot) return false;
+        var task = _prefetchedCacheTask;
+        _prefetchedCacheTask = null;
+        var cached = task is not null ? await task : await ReadCachedDataAsync(location);
+        if (!SameLocation(cached.Location, CurrentLocation)) cached = await ReadCachedDataAsync(CurrentLocation);
+        if (!SameLocation(location, CurrentLocation) || _liveAppliedGeneration > 0 || cached.Weather is not { } snapshot) return false;
 
-        _narrativeCache = (location.StorageKey, narrativesTask.Result);
-        Apply(snapshot, narrativesTask.Result);
-        if (environmentTask.Result is { } environment)
+        _narrativeCache = (location.StorageKey, cached.Narratives);
+        Apply(snapshot, cached.Narratives);
+        if (cached.Environment is { } environment)
         {
             EnvironmentalData = environment;
             ApplyEnvironmentalSummary(environment);
         }
-        var (nearTides, tideSnapshot) = tidesTask.Result;
-        TideVisibility = nearTides ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
-        if (tideSnapshot is not null) ApplyTides(tideSnapshot);
-        else if (!nearTides) TideStationName = "No nearby tide station";
+        TideVisibility = cached.NearTides ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        if (cached.Tides is not null) ApplyTides(cached.Tides);
+        else if (!cached.NearTides) TideStationName = "No nearby tide station";
         return true;
     }
 
@@ -209,6 +227,7 @@ public partial class MainViewModel : ObservableObject
 
             var snapshot = await weatherTask;
             if (ct.IsCancellationRequested) return;
+            _liveAppliedGeneration = generation;
             var knownNarratives = narrativesTask.IsCompletedSuccessfully ? narrativesTask.Result
                 : _narrativeCache.LocationKey == location.StorageKey ? _narrativeCache.Values
                 : new Dictionary<DateOnly, string>();
@@ -216,10 +235,14 @@ public partial class MainViewModel : ObservableObject
 
             var narratives = await narrativesTask;
             if (ct.IsCancellationRequested) return;
-            if (narratives.Count > 0 && !ReferenceEquals(narratives, knownNarratives))
+            if (narratives.Count > 0 && !NarrativesEqual(narratives, knownNarratives))
             {
                 _narrativeCache = (location.StorageKey, narratives);
                 Apply(snapshot, narratives);
+            }
+            else if (narratives.Count > 0)
+            {
+                _narrativeCache = (location.StorageKey, narratives);
             }
 
             var alertsAvailable = await alertsTask;
@@ -261,7 +284,6 @@ public partial class MainViewModel : ObservableObject
     {
         try
         {
-            await LoadTideStationCatalogAsync(ct);
             var stationId = TideStationId;
             var nearTides = stationId is not null || await _tides.IsNearStationAsync(location, 180, ct);
             if (ct.IsCancellationRequested) return;
@@ -287,6 +309,11 @@ public partial class MainViewModel : ObservableObject
             TidePredictions.Clear();
         }
         catch { }
+        finally
+        {
+            // Zero means a saved nearest station was used and the catalog was never needed.
+            if (!ct.IsCancellationRequested && _tides.CatalogStatus.StationCount > 0) ApplyTideCatalogStatus();
+        }
     }
 
     private async Task<bool> LoadAlertsAsync(LocationResult location, CancellationToken ct)
@@ -410,13 +437,28 @@ public partial class MainViewModel : ObservableObject
         catch { TideVisibility = Microsoft.UI.Xaml.Visibility.Collapsed; TideStationName = "Tide predictions unavailable"; TidePredictions.Clear(); }
     }
 
-    private async Task LoadTideStationCatalogAsync(CancellationToken ct)
+    private Task? _tideCatalogLoadTask;
+
+    /// <summary>Loads the full ~3,500-station NOAA catalog on demand when the picker or Settings opens.</summary>
+    public Task EnsureTideStationCatalogLoadedAsync(CancellationToken ct = default)
     {
-        if (_tideStationCatalogLoaded) return;
-        var stations = await _tides.GetStationsAsync(ct);
-        await ApplyTideStationChoicesAsync(stations);
-        ApplyTideCatalogStatus();
-        _tideStationCatalogLoaded = true;
+        if (_tideStationCatalogLoaded) return Task.CompletedTask;
+        return _tideCatalogLoadTask ??= LoadTideStationCatalogCoreAsync(ct);
+    }
+
+    private async Task LoadTideStationCatalogCoreAsync(CancellationToken ct)
+    {
+        try
+        {
+            var stations = await _tides.GetStationsAsync(ct);
+            await ApplyTideStationChoicesAsync(stations);
+            ApplyTideCatalogStatus();
+            _tideStationCatalogLoaded = true;
+        }
+        finally
+        {
+            if (!_tideStationCatalogLoaded) _tideCatalogLoadTask = null;
+        }
     }
 
     public async Task RefreshTideStationCatalogAsync(CancellationToken ct = default)
@@ -451,6 +493,8 @@ public partial class MainViewModel : ObservableObject
     private void ApplyTides(TideSnapshot snapshot)
     {
         _latestTideSnapshot = snapshot;
+        if (TideStationId is not null && !TideStationChoices.Any(item => item.Id == snapshot.Station.Id))
+            TideStationChoices.Add(new TideStationChoice(snapshot.Station.Id, snapshot.Station.DisplayName));
         TideStationChoices[0].DisplayName = TideStationId is null
             ? $"Automatic — {snapshot.Station.DisplayName}"
             : "Automatic — nearest station";
@@ -524,8 +568,7 @@ public partial class MainViewModel : ObservableObject
         Temperature = $"{s.Current.Temperature:0}{degree}";
         Condition = WeatherCode.Description(s.Current.WeatherCode);
         ConditionGlyph = WeatherCode.Glyph(s.Current.WeatherCode, s.Current.IsDay);
-        HeroArtwork = ForecastArtwork("hero", s.Current.WeatherCode, s.Current.IsDay, time: s.Current.UpdatedAt);
-        HeroArtworkUnderlay = ForecastArtwork("hero", s.Current.WeatherCode, s.Current.IsDay, underlay: true, time: s.Current.UpdatedAt);
+        HeroArtwork = ForecastArtwork(HeroArtworkSize, s.Current.WeatherCode, s.Current.IsDay, s.Current.UpdatedAt);
         HeroArtworkVisibility = HeroArtwork is null ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
         ConditionGlyphVisibility = HeroArtwork is null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
         FeelsLike = $"Feels like {s.Current.FeelsLike:0}{degree}";
@@ -562,14 +605,14 @@ public partial class MainViewModel : ObservableObject
         if (hourly.Count == 0) hourly = s.Hourly.ToList();
         var daily = s.Daily.Where(x => x.Date.Date >= DateTime.Today).ToList();
         if (daily.Count == 0) daily = s.Daily.ToList();
-        Replace(Hours, hourly.Select(x => new HourlyItem(x.Time, x.Time.ToString(x.Time.Date == forecastDate ? "h tt" : "ddd h tt"), WeatherCode.Glyph(x.WeatherCode), WeatherCode.Description(x.WeatherCode), $"{x.Temperature:0}{degree}", $"{x.PrecipitationProbability}%", x.DewPoint is double dewPoint ? $"{dewPoint:0}{degree}" : "—", ForecastTint(x.WeatherCode, x.Time.Hour is >= 7 and < 19), ForecastArtwork("hourly", x.WeatherCode, x.Time.Hour is >= 7 and < 19, time: x.Time), ForecastArtwork("hourly", x.WeatherCode, x.Time.Hour is >= 7 and < 19, underlay: true, time: x.Time))));
+        Replace(Hours, hourly.Select(x => new HourlyItem(x.Time, x.Time.ToString(x.Time.Date == forecastDate ? "h tt" : "ddd h tt"), WeatherCode.Glyph(x.WeatherCode), WeatherCode.Description(x.WeatherCode), $"{x.Temperature:0}{degree}", $"{x.PrecipitationProbability}%", x.DewPoint is double dewPoint ? $"{dewPoint:0}{degree}" : "—", ForecastTint(x.WeatherCode, x.Time.Hour is >= 7 and < 19), ForecastArtwork(HourlyArtworkSize, x.WeatherCode, x.Time.Hour is >= 7 and < 19, x.Time))));
         Replace(Days, daily.Select((x, i) => new DailyItem(
             i == 0 ? "Today" : x.Date.ToString("ddd"), x.Date.ToString("dddd, MMMM d"),
             WeatherCode.Glyph(x.WeatherCode), WeatherCode.Description(x.WeatherCode),
             $"{x.High:0}{degree}", $"{x.Low:0}{degree}", $"{x.PrecipitationProbability}%", ForecastTint(x.WeatherCode, true),
             x.Sunrise.ToString("t"), x.Sunset.ToString("t"),
             narratives.TryGetValue(DateOnly.FromDateTime(x.Date), out var narrative) ? narrative : $"{WeatherCode.Description(x.WeatherCode)} with a high near {x.High:0}{degree} and a low near {x.Low:0}{degree}. The chance of precipitation is {x.PrecipitationProbability}%.",
-            ForecastArtwork("daily", x.WeatherCode, true, time: x.Date), ForecastArtwork("daily", x.WeatherCode, true, underlay: true, time: x.Date))));
+            ForecastArtwork(DailyArtworkSize, x.WeatherCode, true, x.Date))));
     }
 
     private void ApplyMoonPhase()
@@ -795,37 +838,45 @@ public partial class MainViewModel : ObservableObject
         return Windows.UI.Color.FromArgb(25, (byte)r, (byte)g, (byte)b);
     }
 
-    /// <param name="usage">
-    /// Which surface the artwork is drawn on. Sources are shared only between images of the
-    /// same size, so each SVG is rasterized once per size and reused across refreshes
-    /// instead of blanking and re-decoding every time the forecast updates.
+    // The Width of the matching Image elements in MainWindow.xaml.
+    private const int HeroArtworkSize = 150;
+    private const int HourlyArtworkSize = 38;
+    private const int DailyArtworkSize = 42;
+
+    /// <param name="size">
+    /// The width the artwork is shown at. Each picture is decoded once per size and reused
+    /// across refreshes instead of blanking and re-decoding every time the forecast updates.
     /// </param>
-    private static Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? ForecastArtwork(string usage, int code, bool isDay, bool underlay = false, DateTime? time = null)
+    private static Microsoft.UI.Xaml.Media.Imaging.BitmapImage? ForecastArtwork(int size, int code, bool isDay, DateTime time)
     {
-        var nearFullMoon = !isDay && IsNearFullMoon(time ?? DateTime.Now);
+        var nearFullMoon = !isDay && IsNearFullMoon(time);
         var fileName = code switch
         {
-            0 => isDay ? "01_clear_day.svg" : nearFullMoon ? "13_full_moon.svg" : "11_clear_night.svg",
-            1 => isDay ? "03_mostly_sunny.svg" : nearFullMoon ? "14_moon_cloud.svg" : "12_partly_cloudy_night.svg",
-            2 => isDay ? "04_partly_cloudy_day.svg" : nearFullMoon ? "14_moon_cloud.svg" : "12_partly_cloudy_night.svg",
-            3 => isDay ? "05_mostly_cloudy_day.svg" : "15_cloudy_night.svg",
-            45 or 48 => "18_fog.svg",
-            51 or 53 or 55 => isDay ? "08_rain_day.svg" : "09_rain.svg",
-            >= 61 and <= 65 or >= 80 and <= 82 => isDay ? "08_rain_day.svg" : "09_rain.svg",
-            56 or 57 or 66 or 67 => "19_wintry_mix.svg",
-            71 => "16_snow.svg",
-            73 or 75 or 85 or 86 => "17_heavy_snow.svg",
-            77 => "19_wintry_mix.svg",
-            95 => isDay ? "06_thunderstorm_day.svg" : "07_thunderstorm.svg",
-            96 or 99 => "10_thunderstorm_rain.svg",
+            0 => isDay ? "01_clear_day.png" : nearFullMoon ? "13_full_moon.png" : "11_clear_night.png",
+            1 => isDay ? "03_mostly_sunny.png" : nearFullMoon ? "14_moon_cloud.png" : "12_partly_cloudy_night.png",
+            2 => isDay ? "04_partly_cloudy_day.png" : nearFullMoon ? "14_moon_cloud.png" : "12_partly_cloudy_night.png",
+            3 => isDay ? "05_mostly_cloudy_day.png" : "15_cloudy_night.png",
+            45 or 48 => "18_fog.png",
+            51 or 53 or 55 => isDay ? "08_rain_day.png" : "09_rain.png",
+            >= 61 and <= 65 or >= 80 and <= 82 => isDay ? "08_rain_day.png" : "09_rain.png",
+            56 or 57 or 66 or 67 => "19_wintry_mix.png",
+            71 => "16_snow.png",
+            73 or 75 or 85 or 86 => "17_heavy_snow.png",
+            77 => "19_wintry_mix.png",
+            95 => isDay ? "06_thunderstorm_day.png" : "07_thunderstorm.png",
+            96 or 99 => "10_thunderstorm_rain.png",
             _ => null
         };
 
         if (fileName is null) return null;
-        var uri = $"ms-appx:///Assets/weather/{(underlay ? "condition-underlays" : "conditions")}/{fileName}";
-        var key = $"{usage}|{uri}";
+        var key = $"{size}|{fileName}";
         if (!ArtworkCache.TryGetValue(key, out var source))
-            ArtworkCache[key] = source = new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource { UriSource = new Uri(uri) };
+            ArtworkCache[key] = source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage
+            {
+                DecodePixelType = Microsoft.UI.Xaml.Media.Imaging.DecodePixelType.Logical,
+                DecodePixelWidth = size,
+                UriSource = new Uri($"ms-appx:///Assets/weather/rendered/{fileName}")
+            };
         return source;
     }
 
@@ -851,7 +902,20 @@ public partial class MainViewModel : ObservableObject
         }
         while (target.Count > items.Count) target.RemoveAt(target.Count - 1);
     }
+    private static bool NarrativesEqual(IReadOnlyDictionary<DateOnly, string> a, IReadOnlyDictionary<DateOnly, string> b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.Count != b.Count) return false;
+        foreach (var pair in a)
+        {
+            if (!b.TryGetValue(pair.Key, out var other) || !string.Equals(pair.Value, other, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
     private static bool SameLocation(LocationResult a, LocationResult b) => Math.Abs(a.Latitude - b.Latitude) < .001 && Math.Abs(a.Longitude - b.Longitude) < .001;
+    private sealed record CachedDashboardData(LocationResult Location, WeatherSnapshot? Weather, IReadOnlyDictionary<DateOnly, string> Narratives, EnvironmentalSnapshot? Environment, bool NearTides, TideSnapshot? Tides);
     private (double Factor, string Label) WindConversion()
     {
         var sourceIsKmh = Metric;
@@ -869,7 +933,7 @@ public partial class MainViewModel : ObservableObject
     private static string Friendly(Exception ex) => ex is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } ? "The provider is rate-limiting requests; try again shortly." : ex.Message;
 }
 
-public sealed record HourlyItem(DateTime Timestamp, string Time, string Glyph, string Condition, string Temperature, string Precipitation, string DewPoint, Windows.UI.Color TintColor, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? Artwork, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? ArtworkUnderlay)
+public sealed record HourlyItem(DateTime Timestamp, string Time, string Glyph, string Condition, string Temperature, string Precipitation, string DewPoint, Windows.UI.Color TintColor, Microsoft.UI.Xaml.Media.Imaging.BitmapImage? Artwork)
 {
     public Microsoft.UI.Xaml.Visibility StandardGlyphVisibility => Artwork is null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     public Microsoft.UI.Xaml.Visibility ArtworkVisibility => Artwork is null ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
@@ -888,7 +952,7 @@ public sealed partial class TideStationChoice : ObservableObject
         this.displayName = displayName;
     }
 }
-public sealed record DailyItem(string Day, string FullDate, string Glyph, string Condition, string High, string Low, string Precipitation, Windows.UI.Color TintColor, string Sunrise, string Sunset, string Summary, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? Artwork, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? ArtworkUnderlay)
+public sealed record DailyItem(string Day, string FullDate, string Glyph, string Condition, string High, string Low, string Precipitation, Windows.UI.Color TintColor, string Sunrise, string Sunset, string Summary, Microsoft.UI.Xaml.Media.Imaging.BitmapImage? Artwork)
 {
     public Microsoft.UI.Xaml.Visibility StandardGlyphVisibility => Artwork is null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     public Microsoft.UI.Xaml.Visibility ArtworkVisibility => Artwork is null ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;

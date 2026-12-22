@@ -2,6 +2,16 @@
 
 Notable user-facing changes to Forecast Center are recorded here. GitHub Releases contain matching downloadable installer notes.
 
+## 1.0.7 - 2026-12-22
+
+### Improved
+
+- Launch uses about half as much processor time. Weather icons are now ready-made images instead of artwork drawn from scratch each time.
+- Saved forecasts load while the window is still being built, and the radar map starts sooner.
+- Reopening the app within 45 minutes reuses the saved future radar instead of downloading it again. Frames for the last two locations you used are kept on your PC.
+- The radar animation reuses the images it has already loaded instead of downloading them again on every repeat.
+- The nearest tide station is remembered for each location, and the full station list is built only when you open Settings or the station picker.
+
 ## 1.0.6 - 2026-11-13
 
 ### Changed

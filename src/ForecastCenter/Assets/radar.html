@@ -1,5 +1,7 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin>
+<link rel="preconnect" href="https://mapservices.weather.noaa.gov" crossorigin>
 <link rel="stylesheet" href="vendor/leaflet-1.9.4.css">
 <link rel="stylesheet" href="vendor/maplibre-gl-5.19.0.css">
 <style>
@@ -15,7 +17,7 @@ body:not(.dark-map) .mode,body:not(.dark-map) .panel,body:not(.dark-map) .key-bu
 <script src="vendor/leaflet-1.9.4.js"></script>
 <script src="vendor/maplibre-gl-5.19.0.js"></script>
 <script src="vendor/maplibre-gl-leaflet-0.1.3.js"></script><script>
-const q=new URLSearchParams(location.search),lat=+(q.get('lat')||40.7128),lon=+(q.get('lon')||-74.006),dashboard=q.get('dashboard')==='1';document.body.classList.toggle('dashboard',dashboard);const post=value=>window.chrome?.webview?.postMessage(JSON.stringify(value));if(dashboard){document.body.addEventListener('pointerenter',()=>post({type:'radarHover',visible:true}));document.body.addEventListener('pointerleave',()=>post({type:'radarHover',visible:false}));window.addEventListener('blur',()=>post({type:'radarHover',visible:false}));document.addEventListener('visibilitychange',()=>{if(document.hidden)post({type:'radarHover',visible:false})})}const immersiveZoom=Math.max(8,Math.min(9,7+Math.round(Math.log2(Math.max(1,innerWidth/700))))),initialZoom=dashboard?7:immersiveZoom;const map=L.map('map',{zoomControl:true,attributionControl:false,scrollWheelZoom:false}).setView([lat,lon],initialZoom);if(dashboard)map.on('click',()=>post({type:'expandRadar'}));let baseLayer,radarReadyPosted=false;const markRadarReady=()=>{if(radarReadyPosted)return;radarReadyPosted=true;post({type:'radarReady'})};setTimeout(markRadarReady,4000);function setMapTheme(theme){if(baseLayer)map.removeLayer(baseLayer);const dark=theme==='dark',style=dark?'dark':'liberty';document.body.classList.toggle('dark-map',dark);baseLayer=L.maplibreGL({style:`https://tiles.openfreemap.org/styles/${style}`,interactive:false}).addTo(map);try{const gl=baseLayer.getMaplibreMap();if(gl.loaded())markRadarReady();else gl.once('load',markRadarReady)}catch{markRadarReady()}}window.setMapTheme=setMapTheme;setMapTheme(q.get('theme')==='dark'?'dark':'light');L.circleMarker([lat,lon],{radius:7,color:'#fff',weight:2,fillColor:'#1683ff',fillOpacity:1}).addTo(map).bindTooltip('Current location');let observedFrames=[],hrrrFrames=[],forecastTimes=(q.get('ft')||'').split(',').filter(Boolean),layer,pendingLayer,index=0,timer,loading=false,activeKind='current',transitionId=0,hasAutoplayed=false;const range=document.querySelector('#timeline'),time=document.querySelector('#time'),play=document.querySelector('#play'),error=document.querySelector('#error'),key=document.querySelector('#key'),legend=document.querySelector('#legend');
+const q=new URLSearchParams(location.search),lat=+(q.get('lat')||40.7128),lon=+(q.get('lon')||-74.006),dashboard=q.get('dashboard')==='1';document.body.classList.toggle('dashboard',dashboard);const post=value=>window.chrome?.webview?.postMessage(JSON.stringify(value));if(dashboard){document.body.addEventListener('pointerenter',()=>post({type:'radarHover',visible:true}));document.body.addEventListener('pointerleave',()=>post({type:'radarHover',visible:false}));window.addEventListener('blur',()=>post({type:'radarHover',visible:false}));document.addEventListener('visibilitychange',()=>{if(document.hidden)post({type:'radarHover',visible:false})})}const immersiveZoom=Math.max(8,Math.min(9,7+Math.round(Math.log2(Math.max(1,innerWidth/700))))),initialZoom=dashboard?7:immersiveZoom;const map=L.map('map',{zoomControl:true,attributionControl:false,scrollWheelZoom:false}).setView([lat,lon],initialZoom);if(dashboard)map.on('click',()=>post({type:'expandRadar'}));let baseLayer,radarReadyPosted=false;const markRadarReady=()=>{if(radarReadyPosted)return;radarReadyPosted=true;post({type:'radarReady'})};setTimeout(markRadarReady,4000);function setMapTheme(theme){if(baseLayer)map.removeLayer(baseLayer);const dark=theme==='dark',style=dark?'dark':'liberty';document.body.classList.toggle('dark-map',dark);baseLayer=L.maplibreGL({style:`https://tiles.openfreemap.org/styles/${style}`,interactive:false,fadeDuration:0}).addTo(map);try{const gl=baseLayer.getMaplibreMap();if(gl.loaded())markRadarReady();else gl.once('load',markRadarReady)}catch{markRadarReady()}}window.setMapTheme=setMapTheme;setMapTheme(q.get('theme')==='dark'?'dark':'light');L.circleMarker([lat,lon],{radius:7,color:'#fff',weight:2,fillColor:'#1683ff',fillOpacity:1}).addTo(map).bindTooltip('Current location');let observedFrames=[],hrrrFrames=[],forecastTimes=(q.get('ft')||'').split(',').filter(Boolean),layer,pendingLayer,index=0,timer,loading=false,activeKind='current',transitionId=0,hasAutoplayed=false;const range=document.querySelector('#timeline'),time=document.querySelector('#time'),play=document.querySelector('#play'),error=document.querySelector('#error'),key=document.querySelector('#key'),legend=document.querySelector('#legend');
 const frameTimestamp=document.querySelector('#frameTimestamp'),nowMarker=document.querySelector('#nowMarker'),timelineLabels=document.querySelector('#timelineLabels');const playIcon='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.7v10.6L13 8z"/></svg>',pauseIcon='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zm6 0h3v11h-3z"/></svg>';play.innerHTML=playIcon;function setFrameTime(value,compact){time.textContent=value;frameTimestamp.textContent=compact}
 key.innerHTML='<span id="rainRow" class="key-row"><span class="key-labels"><span id="keyLow">Light</span><span id="keyTitle"></span><span id="keyHigh">Heavy</span></span><span id="keyStrip" class="key-strip"></span></span><span id="snowRow" class="key-row"><span class="key-labels"><span>Light</span><span>Snow</span><span>Heavy</span></span><span id="snowStrip" class="key-strip"></span></span>';document.body.insertAdjacentHTML('beforeend','<div class="map-attribution">NOAA/NWS MRMS &middot; &copy; OpenStreetMap &middot; OpenMapTiles &middot; OpenFreeMap &middot; GeoNames</div>');const rainRow=document.querySelector('#rainRow'),snowRow=document.querySelector('#snowRow'),keyStrip=document.querySelector('#keyStrip'),snowStrip=document.querySelector('#snowStrip'),keyTitle=document.querySelector('#keyTitle'),keyLow=document.querySelector('#keyLow'),keyHigh=document.querySelector('#keyHigh');snowStrip.style.background='linear-gradient(90deg,#e8ddff,#cbb8fb 42%,#8b5cf0 72%,#672fdf)';
 document.addEventListener('wheel',e=>{e.preventDefault();if(e.ctrlKey){map.setZoom(map.getZoom()+(e.deltaY<0?1:-1));return}if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(JSON.stringify({type:'pageWheel',delta:e.deltaY}))},{passive:false});
@@ -25,7 +27,48 @@ const PurpleSnowTileLayer=L.TileLayer.extend({createTile(coords,done){const tile
 function frames(){const current=observedFrames.map(value=>({kind:'current',time:new Date(value.Time).getTime(),value}));const source=hrrrFrames.length?hrrrFrames:forecastTimes;const future=source.map(value=>({kind:'future',time:new Date(value.Time||value+'Z').getTime(),value}));return current.concat(future).sort((a,b)=>a.time-b.time)}function updateTimeline(){const items=frames();if(!items.length)return;const first=items[0].time,last=items[items.length-1].time,currentItems=items.filter(item=>item.kind==='current'),nowTime=currentItems.length?currentItems[currentItems.length-1].time:Date.now(),span=Math.max(1,last-first);range.min=Math.floor(first/60000);range.max=Math.ceil(last/60000);range.step=1;const position=Math.max(0,Math.min(100,(nowTime-first)/span*100));const wrap=document.querySelector('.timeline-wrap');range.style.setProperty('--now-position',`${position}%`);wrap.style.setProperty('--now-position',`${position}%`);const formatter=new Intl.DateTimeFormat([],{hour:'numeric',minute:'2-digit'}),ticks=[];for(let i=0;i<5;i++){const pct=i*25;if(Math.abs(pct-position)<7&&i!==0&&i!==4)continue;const tickTime=first+span*pct/100,edge=i===0?' edge-start':i===4?' edge-end':'';ticks.push(`<span class="${edge}" style="left:${pct}%">${formatter.format(new Date(tickTime))}</span>`)}ticks.push(`<span class="now" style="left:${position}%">Now</span>`);timelineLabels.innerHTML=ticks.join('')}function stop(){if(!timer)return;clearInterval(timer);timer=null;play.innerHTML=playIcon;play.title='Play radar'}
 const rainKey=[['#04e9e7','Very light'],['#01a0f6','Light'],['#00c800','Moderate'],['#ffff00','Heavy'],['#ff9000','Very heavy'],['#ff0000','Severe'],['#ff00ff','Extreme']];const rows=values=>values.map(([color,label])=>`<div class="legend-row"><span class="swatch" style="background:${color}"></span><span>${label}</span></div>`).join('');function renderLegend(){legend.innerHTML=`<div class="legend-title">Radar intensity</div>${rows(rainKey)}`}renderLegend();key.onclick=()=>{const open=legend.classList.toggle('show');key.setAttribute('aria-expanded',open)};
 function updateKeyStrip(){keyTitle.textContent='';keyLow.textContent='Light';keyHigh.textContent='Heavy';snowRow.style.display='none';keyStrip.style.background='linear-gradient(90deg,#04e9e7 0%,#01a0f6 18%,#0000f6 30%,#00ff00 42%,#009000 54%,#ffff00 66%,#ff9000 78%,#ff0000 89%,#ff00ff 100%)'}updateKeyStrip();
-function resilientWms(url,options){const value=L.tileLayer.wms(url,{...options,tileSize:512,keepBuffer:2});value.on('tileerror',event=>{const tile=event.tile,retries=+(tile.dataset.fcRetries||0);tile.style.visibility='hidden';if(retries>=2)return;tile.dataset.fcRetries=String(retries+1);setTimeout(()=>{try{const retryUrl=new URL(tile.src);retryUrl.searchParams.set('_fc_retry',`${retries+1}-${Date.now()}`);tile.src=retryUrl.toString()}catch{}},140*(retries+1))});value.on('tileload',event=>{event.tile.style.visibility='visible'});return value}
+// NOAA sends radar tiles without a cache lifetime, so the browser would download every frame
+// again on each pass of the animation. Keep the most recently used tiles here instead.
+const radarTiles=new Map(),radarTileLimit=300;
+async function downloadRadarTile(url){
+  for(let attempt=0;;attempt++){
+    try{
+      const response=await fetch(attempt?`${url}&_fc_retry=${attempt}-${Date.now()}`:url);
+      // NOAA reports errors as XML with a 200 status.
+      if(!response.ok||!(response.headers.get('content-type')||'').startsWith('image/'))throw new Error('Radar tile unavailable');
+      const tile=await response.blob();
+      // Throws on a damaged image, so it is retried rather than kept.
+      (await createImageBitmap(tile)).close();
+      return tile;
+    }catch(error){if(attempt>=2)throw error}
+    await new Promise(resolve=>setTimeout(resolve,140*(attempt+1)));
+  }
+}
+function radarTile(url){
+  let tile=radarTiles.get(url);
+  if(tile)radarTiles.delete(url);
+  else{
+    tile=downloadRadarTile(url);
+    // Remember a failure briefly, so a frame NOAA has not published yet is not requested on every pass.
+    tile.catch(()=>setTimeout(()=>{if(radarTiles.get(url)===tile)radarTiles.delete(url)},30000));
+  }
+  radarTiles.set(url,tile);
+  if(radarTiles.size>radarTileLimit)radarTiles.delete(radarTiles.keys().next().value);
+  return tile;
+}
+const CachedWmsLayer=L.TileLayer.WMS.extend({createTile(coords,done){
+  const image=document.createElement('img');image.alt='';
+  const url=this.getTileUrl(coords);
+  radarTile(url).then(blob=>{
+    const source=URL.createObjectURL(blob),finish=error=>{URL.revokeObjectURL(source);done(error,image)};
+    image.onload=()=>finish(null);image.onerror=()=>finish(new Error('Radar tile unreadable'));image.src=source;
+  },error=>{
+    // fetch rejects with TypeError when NOAA is unreachable or stops allowing cross-origin reads; a plain image needs no such permission.
+    if(!(error instanceof TypeError)){done(error,image);return}
+    image.onload=()=>done(null,image);image.onerror=()=>done(error,image);image.src=url;
+  });
+  return image;
+}});
 function transitionTo(next,targetOpacity){const id=++transitionId;if(pendingLayer){map.removeLayer(pendingLayer);pendingLayer=null}pendingLayer=next;next.setOpacity(0).addTo(map);let revealed=false;const reveal=()=>{if(revealed||id!==transitionId)return;revealed=true;const previous=layer;layer=next;pendingLayer=null;requestAnimationFrame(()=>{next.setOpacity(targetOpacity);if(previous)previous.setOpacity(0)});if(previous)setTimeout(()=>{if(map.hasLayer(previous))map.removeLayer(previous)},470)};next.once('load',reveal);setTimeout(reveal,1100)}
 function show(i){
   const items=frames();
@@ -36,7 +79,7 @@ function show(i){
   let next,targetOpacity;
   if(item.kind==='current'){
     const f=item.value,frameTime=new Date(f.Time);
-    next=resilientWms('https://mapservices.weather.noaa.gov/eventdriven/services/radar/radar_base_reflectivity_time/ImageServer/WMSServer',{layers:'radar_base_reflectivity_time',format:'image/png32',transparent:true,version:'1.3.0',time:frameTime.toISOString(),opacity:0,zIndex:5,updateWhenIdle:true});
+    next=new CachedWmsLayer('https://mapservices.weather.noaa.gov/eventdriven/services/radar/radar_base_reflectivity_time/ImageServer/WMSServer',{tileSize:512,keepBuffer:2,layers:'radar_base_reflectivity_time',format:'image/png32',transparent:true,version:'1.3.0',time:frameTime.toISOString(),opacity:0,zIndex:5,updateWhenIdle:true});
     targetOpacity=.78;
     setFrameTime(`Current radar · ${frameTime.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`,frameTime.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}));
   }else{
@@ -54,5 +97,5 @@ function show(i){
   transitionTo(next,targetOpacity);error.style.display='none';
 }
 function toggle(){if(timer)stop();else{timer=setInterval(()=>{const items=frames();show(index>=items.length-1?0:index+1)},800);play.innerHTML=pauseIcon;play.title='Pause radar'}}
-window.setObservedFrames=values=>{const selectedTime=frames()[index]?.time;observedFrames=Array.isArray(values)?values:[];updateTimeline();const items=frames();if(items.length){const nextIndex=selectedTime?items.reduce((best,item,i)=>Math.abs(item.time-selectedTime)<Math.abs(items[best].time-selectedTime)?i:best,0):0;show(nextIndex);if(!hasAutoplayed){hasAutoplayed=true;setTimeout(toggle,500)}}};window.setHrrrFrames=values=>{const selectedTime=frames()[index]?.time;hrrrFrames=Array.isArray(values)?values:[];updateTimeline();const items=frames();if(items.length){const nextIndex=selectedTime?items.reduce((best,item,i)=>Math.abs(item.time-selectedTime)<Math.abs(items[best].time-selectedTime)?i:best,0):0;show(nextIndex)}};window.setForecastTimes=values=>{forecastTimes=Array.isArray(values)?values:[];if(!hrrrFrames.length)updateTimeline()};range.oninput=e=>{stop();const target=+e.target.value*60000,items=frames();if(items.length)show(items.reduce((best,item,i)=>Math.abs(item.time-target)<Math.abs(items[best].time-target)?i:best,0))};play.onclick=toggle;
+window.setObservedFrames=values=>{const selectedTime=frames()[index]?.time;observedFrames=Array.isArray(values)?values:[];updateTimeline();const items=frames();if(items.length){const nextIndex=selectedTime?items.reduce((best,item,i)=>Math.abs(item.time-selectedTime)<Math.abs(items[best].time-selectedTime)?i:best,0):0;show(nextIndex);if(!hasAutoplayed){hasAutoplayed=true;setTimeout(toggle,500)}}};window.setHrrrFrames=values=>{const selectedTime=frames()[index]?.time;hrrrFrames=Array.isArray(values)?values:[];updateTimeline();const items=frames();if(items.length){const nextIndex=selectedTime?items.reduce((best,item,i)=>Math.abs(item.time-selectedTime)<Math.abs(items[best].time-selectedTime)?i:best,0):0;show(nextIndex)}};window.setForecastTimes=values=>{forecastTimes=Array.isArray(values)?values:[];if(!hrrrFrames.length)updateTimeline()};range.oninput=e=>{stop();const target=+e.target.value*60000,items=frames();if(items.length)show(items.reduce((best,item,i)=>Math.abs(item.time-target)<Math.abs(items[best].time-target)?i:best,0))};play.onclick=toggle;post({type:'radarDomReady'});
 </script></body></html>

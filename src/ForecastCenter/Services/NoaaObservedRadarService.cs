@@ -9,11 +9,8 @@ public sealed record NoaaObservedRadarFrame(DateTimeOffset Time);
 public sealed class NoaaObservedRadarService
 {
     private const string ServiceUrl = "https://mapservices.weather.noaa.gov/eventdriven/rest/services/radar/radar_base_reflectivity_time/ImageServer";
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http = HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(15));
     private readonly Dictionary<string, CacheEntry> _cache = [];
-
-    public NoaaObservedRadarService() =>
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
 
     public async Task<IReadOnlyList<NoaaObservedRadarFrame>> GetFramesAsync(double latitude, double longitude, CancellationToken ct = default)
     {

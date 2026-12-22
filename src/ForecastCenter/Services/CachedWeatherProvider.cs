@@ -25,8 +25,11 @@ public sealed class CachedWeatherProvider : IWeatherProvider
         try
         {
             var result = await _inner.GetWeatherAsync(location, metric, cancellationToken);
-            Directory.CreateDirectory(_folder);
-            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(result), cancellationToken);
+            await Task.Run(async () =>
+            {
+                Directory.CreateDirectory(_folder);
+                await File.WriteAllTextAsync(path, JsonSerializer.Serialize(result), cancellationToken);
+            }, cancellationToken);
             LastResultWasCached = false;
             WriteDiagnostic("Last refresh succeeded.");
             return result;

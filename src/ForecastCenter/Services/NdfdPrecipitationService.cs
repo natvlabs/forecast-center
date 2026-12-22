@@ -5,11 +5,9 @@ namespace ForecastCenter.Services;
 public sealed class NdfdPrecipitationService
 {
     private const string CapabilitiesUrl = "https://digital.weather.gov/ndfd.conus/wms?SERVICE=WMS&REQUEST=GetCapabilities";
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http = HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(15));
     private IReadOnlyList<DateTimeOffset> _cached = [];
     private DateTimeOffset _cachedAt = DateTimeOffset.MinValue;
-
-    public NdfdPrecipitationService() => _http.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
 
     public async Task<IReadOnlyList<DateTimeOffset>> GetValidTimesAsync(bool force = false, CancellationToken cancellationToken = default)
     {

@@ -32,13 +32,13 @@ public sealed class WindowsLocationService
         return new LocationResult(string.IsNullOrWhiteSpace(city) ? "Current location" : city, region, country, point.Latitude, point.Longitude);
     }
 
+    private static readonly HttpClient Http = HttpClients.Create(AppIdentity.NetworkUserAgent, TimeSpan.FromSeconds(10));
+
     private static async Task<(string City, string Region, string Country)> ResolveUsPlaceAsync(double latitude, double longitude, CancellationToken ct)
     {
         try
         {
-            using var client = new HttpClient();
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(AppIdentity.NetworkUserAgent);
-            using var response = await client.GetAsync($"https://api.weather.gov/points/{latitude:F4},{longitude:F4}", ct);
+            using var response = await Http.GetAsync($"https://api.weather.gov/points/{latitude:F4},{longitude:F4}", ct);
             if (!response.IsSuccessStatusCode) return ("", "", "");
             using var json = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(ct));
             var relative = json.RootElement.GetProperty("properties").GetProperty("relativeLocation").GetProperty("properties");

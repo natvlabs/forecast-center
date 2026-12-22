@@ -1,10 +1,13 @@
 using Microsoft.UI.Xaml;
+using Microsoft.Web.WebView2.Core;
 
 namespace ForecastCenter;
 
 public partial class App : Application
 {
     private MainWindow? _window;
+    internal static Task<CoreWebView2Environment>? SharedWebViewEnvironmentTask { get; private set; }
+
     public App()
     {
         InitializeComponent();
@@ -19,10 +22,23 @@ public partial class App : Application
             catch { }
         };
     }
+
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         AppIdentity.ApplyProcessIdentity();
+        // Start WebView2 browser-process startup in parallel with window construction and XAML parsing.
+        EnsureWebViewEnvironment();
         _window = new MainWindow();
         _window.Activate();
+    }
+
+    internal static Task<CoreWebView2Environment> EnsureWebViewEnvironment()
+    {
+        if (SharedWebViewEnvironmentTask is { IsFaulted: false, IsCanceled: false } existing)
+            return existing;
+        return SharedWebViewEnvironmentTask = CoreWebView2Environment.CreateWithOptionsAsync(
+            "",
+            Path.Combine(AppIdentity.DataRoot, "WebView2"),
+            new CoreWebView2EnvironmentOptions()).AsTask();
     }
 }
